@@ -36,7 +36,7 @@ REPO = DEFAULT_REPO
 
 
 def discover_client_secret_file(explicit_path: Optional[str] = None) -> Path:
-    """Locates the Desktop OAuth client JSON, preferring configs that include redirect_uris."""
+    """Locates the Desktop OAuth client JSON containing a valid client_secret."""
     if explicit_path:
         p = Path(explicit_path).expanduser().resolve()
         if not p.is_file():
@@ -49,28 +49,71 @@ def discover_client_secret_file(explicit_path: Optional[str] = None) -> Path:
             f"No client_secret_*.json found in {_REPO_ROOT}. Pass --client-secret-file explicitly."
         )
 
-    def _score(path: Path) -> Tuple[int, str]:
+    valid_desktop: List[Tuple[Tuple[int, int, float, str], Path]] = []
+    for path in candidates:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             cfg = data.get("installed") or data.get("web") or {}
+            has_secret = 1 if cfg.get("client_secret") else 0
+            if not has_secret:
+                continue
             has_redirect = 1 if cfg.get("redirect_uris") else 0
-            return (has_redirect, path.name)
+            valid_desktop.append(((has_secret, has_redirect, path.stat().st_mtime, path.name), path))
         except Exception:
-            return (0, path.name)
+            continue
 
-    candidates.sort(key=_score, reverse=True)
-    return candidates[0]
+    if not valid_desktop:
+        raise ValueError(
+            "Found client_secret_*.json file(s), but none contain 'client_secret' "
+            "(Android/public client configs omit client_secret). Download the Desktop app OAuth JSON."
+        )
+
+    valid_desktop.sort(key=lambda pair: pair[0], reverse=True)
+    return valid_desktop[0][1].resolve()
 
 
 def load_oauth_client_config(client_secret_file: Path) -> Tuple[Dict[str, Any], str, str]:
-    """Loads OAuth client config dict, injecting localhost redirect_uris if missing."""
+    """Loads Desktop OAuth client config dict, validating client_secret and injecting localhost redirect_uris."""
     raw = json.loads(client_secret_file.read_text(encoding="utf-8"))
     app_type = next(iter(raw.keys()))
     section = dict(raw[app_type])
+    client_id = (section.get("client_id") or "").strip()
+    client_secret = (section.get("client_secret") or "").strip()
+    if not client_id or not client_secret:
+        raise ValueError(
+            f"OAuth client file '{client_secret_file.name}' lacks 'client_secret' "
+            "(this looks like an Android/public OAuth client config rather than a Desktop app client)."
+        )
     if not section.get("redirect_uris"):
         section["redirect_uris"] = ["http://localhost"]
     raw[app_type] = section
-    return raw, section["client_id"], section["client_secret"]
+    return raw, client_id, client_secret
+
+
+def register_browser(browser_name: Optional[str]) -> Optional[str]:
+    """Registers a named browser (e.g. 'Brave Browser' on macOS) with Python's webbrowser module."""
+    if not browser_name or browser_name.strip().lower() in ("", "default"):
+        return None
+    normalized = browser_name.strip()
+    if normalized.lower() == "brave":
+        normalized = "Brave Browser"
+
+    import webbrowser
+
+    if sys.platform == "darwin":
+        app_path = Path(f"/Applications/{normalized}.app") if not normalized.endswith(".app") else Path(normalized)
+        app_target = str(app_path) if app_path.exists() else normalized
+
+        class _MacOsAppBrowser(webbrowser.BaseBrowser):
+            def open(self, url: str, new: int = 0, autoraise: bool = True) -> bool:
+                res = subprocess.run(["open", "-a", app_target, url], check=False)
+                return res.returncode == 0
+
+        key = "reelix_selected_browser"
+        webbrowser.register(key, None, _MacOsAppBrowser(app_target), preferred=True)
+        return key
+
+    return normalized
 
 
 def get_github_token() -> Optional[str]:
@@ -189,6 +232,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Only verify current env GDRIVE_* credentials against Google Drive without opening a browser.",
     )
+    parser.add_argument(
+        "--browser",
+        type=str,
+        default=os.getenv("REELIX_OAUTH_BROWSER"),
+        help="Browser application to open for consent (e.g. 'Brave Browser').",
+    )
+    parser.add_argument(
+        "--login-hint",
+        type=str,
+        default=os.getenv("REELIX_OAUTH_LOGIN_HINT"),
+        help="Optional Google account email hint to pre-select in OAuth consent flow.",
+    )
+    parser.add_argument(
+        "--timeout-seconds",
+        type=int,
+        default=300,
+        help="Seconds to wait for OAuth browser callback before timing out (default: 300).",
+    )
     args = parser.parse_args(argv)
 
     if args.verify_only:
@@ -207,18 +268,37 @@ def main(argv: Optional[List[str]] = None) -> int:
     client_secret_file = discover_client_secret_file(args.client_secret_file)
     client_config, client_id, client_secret = load_oauth_client_config(client_secret_file)
 
+    browser_key = register_browser(args.browser)
+    auth_kwargs: Dict[str, Any] = {
+        "port": 0,
+        "prompt": "consent",
+        "access_type": "offline",
+        "timeout_seconds": args.timeout_seconds,
+        "browser": browser_key,
+    }
+    if args.login_hint:
+        auth_kwargs["login_hint"] = args.login_hint.strip()
+
     print(f"Using OAuth client config: {client_secret_file.name}")
     print(f"Loaded client credentials (Client ID: {mask_identifier(client_id)})")
+    if args.browser:
+        print(f"Target browser: {args.browser}")
+    if args.login_hint:
+        print(f"Login hint: {mask_identifier(args.login_hint)}")
     print("Launching browser for Google OAuth authorization...")
 
     from google_auth_oauthlib.flow import InstalledAppFlow
 
     flow = InstalledAppFlow.from_client_config(client_config, scopes=SCOPES)
     try:
-        creds = flow.run_local_server(port=0, prompt="consent", access_type="offline")
+        creds = flow.run_local_server(**auth_kwargs)
     except Exception as e:
-        print(f"Browser launch failed ({type(e).__name__}). Falling back to console flow...")
-        creds = flow.run_console()
+        if sys.stdin.isatty():
+            print(f"Browser flow ended ({type(e).__name__}: {e}). Falling back to console flow...")
+            creds = flow.run_console()
+        else:
+            print(f"Browser OAuth authorization did not complete ({type(e).__name__}: {e}).")
+            return 1
 
     if not creds or not creds.refresh_token:
         print("ERROR: Google did not return a refresh_token.")

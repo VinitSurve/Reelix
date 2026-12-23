@@ -127,6 +127,56 @@ class TestAuthPreflight(unittest.TestCase):
             self.assertEqual("test-client-secret", csec)
             self.assertEqual(["http://localhost"], cfg["installed"]["redirect_uris"])
 
+    def test_load_oauth_client_config_rejects_android_client_without_secret(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            android_json = Path(tmpdir) / "client_secret_android.json"
+            android_json.write_text(
+                json.dumps(
+                    {
+                        "installed": {
+                            "client_id": "692598999383-sklgoju.apps.googleusercontent.com",
+                            "project_id": "reelix-513417",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx:
+                load_oauth_client_config(android_json)
+            self.assertIn("client_secret", str(ctx.exception))
+
+    def test_discover_client_secret_file_skips_android_client_missing_secret(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "client_secret_1_android.json").write_text(
+                json.dumps({"installed": {"client_id": "android-id"}}),
+                encoding="utf-8",
+            )
+            desktop = root / "client_secret_2_desktop.json"
+            desktop.write_text(
+                json.dumps(
+                    {
+                        "installed": {
+                            "client_id": "desktop-id",
+                            "client_secret": "desktop-secret",
+                            "redirect_uris": ["http://localhost"],
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch("workers.processor.scripts.refresh_and_update_github_secret._REPO_ROOT", root):
+                picked = discover_client_secret_file()
+            self.assertEqual(desktop.resolve(), picked)
+
+    def test_register_browser_brave_on_macos(self):
+        from workers.processor.scripts.refresh_and_update_github_secret import register_browser
+
+        with patch("sys.platform", "darwin"):
+            key = register_browser("Brave Browser")
+            self.assertEqual("reelix_selected_browser", key)
+            self.assertIsNone(register_browser("default"))
+
 
 if __name__ == "__main__":
     unittest.main()
