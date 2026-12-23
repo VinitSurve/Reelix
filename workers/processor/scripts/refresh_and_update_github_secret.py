@@ -20,10 +20,6 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from google_auth_oauthlib.flow import InstalledAppFlow
-from nacl import encoding, public
-import requests
-
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
@@ -112,6 +108,8 @@ def get_github_token() -> Optional[str]:
 
 def encrypt_secret(public_key_b64: str, secret_value: str) -> str:
     """Encrypts secret using repository public key with libsodium sealed box."""
+    from nacl import encoding, public
+
     public_key = public.PublicKey(public_key_b64.encode("utf-8"), encoding.Base64Encoder)
     sealed_box = public.SealedBox(public_key)
     encrypted = sealed_box.encrypt(secret_value.encode("utf-8"))
@@ -119,7 +117,24 @@ def encrypt_secret(public_key_b64: str, secret_value: str) -> str:
 
 
 def update_github_secret(github_token: str, secret_name: str, secret_value: str, repo: str = REPO) -> bool:
-    """Fetches repo public key and updates secret via GitHub REST API."""
+    """Fetches repo public key and updates secret via GitHub REST API (or `gh secret set` fallback)."""
+    try:
+        import requests
+    except ImportError:
+        requests = None  # type: ignore[assignment]
+
+    if requests is None:
+        proc = subprocess.run(
+            ["gh", "secret", "set", secret_name, "--repo", repo, "--body", secret_value],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            print(f"✓ Successfully updated GitHub secret '{secret_name}' in {repo} via gh CLI")
+            return True
+        print(f"Error updating secret '{secret_name}' via gh CLI: {proc.stderr.strip()}")
+        return False
+
     headers = {
         "Authorization": f"Bearer {github_token}",
         "Accept": "application/vnd.github+json",
@@ -195,6 +210,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"Using OAuth client config: {client_secret_file.name}")
     print(f"Loaded client credentials (Client ID: {mask_identifier(client_id)})")
     print("Launching browser for Google OAuth authorization...")
+
+    from google_auth_oauthlib.flow import InstalledAppFlow
 
     flow = InstalledAppFlow.from_client_config(client_config, scopes=SCOPES)
     try:
