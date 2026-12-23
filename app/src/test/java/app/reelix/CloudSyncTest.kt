@@ -1965,4 +1965,119 @@ class CloudSyncTest {
         val item2 = container.savedItemRepository.getItem(itemId)!!
         assertEquals(10L, item2.lastSyncedProjectionVersion)
     }
+
+    @Test
+    fun syncCompletedJobs_marksSkippedAudioAndUpdatesStageJobsAndMediaAvailable() = runTest {
+        val link = InstagramLink(
+            originalUrl = "https://www.instagram.com/p/DgJzQkCE9fi/",
+            normalizedUrl = "https://www.instagram.com/p/DgJzQkCE9fi",
+            shortcode = "DgJzQkCE9fi",
+            contentType = ContentType.POST,
+        )
+        val outcome = container.savedItemRepository.saveLink(link, source = SaveSource.SHARE)
+        val itemId = (outcome as LinkSaveOutcome.Saved).itemId
+
+        val carouselManifest = CloudJobManifest(
+            itemId = itemId,
+            source = "SHARE",
+            originalUrl = link.originalUrl,
+            postType = "CAROUSEL",
+            status = "COMPLETED",
+            generation = 1,
+            activeGeneration = 1,
+            activeAttemptEpoch = 1,
+            projectionVersion = 3L,
+            media = CloudMediaInfo(
+                fileName = "${itemId}_1.jpg",
+                mimeType = "image/jpeg",
+                driveFileId = "drive_img_1",
+                sizeBytes = 123456L,
+                durationMs = null,
+            ),
+            stages = CloudStageStates(
+                acquisition = "SUCCEEDED",
+                audioExtraction = "SKIPPED",
+                transcription = "SKIPPED",
+                ocr = "SUCCEEDED",
+                geminiAnalysis = "SUCCEEDED",
+            ),
+            results = CloudJobResults(
+                transcript = null,
+                ocrText = "Slide 1: Cloud Architecture",
+                analysis = CloudAnalysisResult(
+                    summary = "Carousel summary",
+                    detailedSummary = "Slide breakdown",
+                    mainTopic = "System Design",
+                    category = "Engineering",
+                    keywords = listOf("queues", "carousel"),
+                    tags = listOf("architecture"),
+                    keyTakeaways = listOf("Use durable queues"),
+                    importantConcepts = listOf("Idempotency"),
+                    actionableSteps = listOf("Enable preflight"),
+                    modelName = "gemini-3.6-flash",
+                    generatedAt = container.clock.now(),
+                ),
+            ),
+            createdAt = container.clock.now(),
+            updatedAt = container.clock.now(),
+        )
+        container.fakeCloudClient.jobs[itemId] = carouselManifest
+
+        val synced = container.cloudSyncRepository.syncCompletedJobs()
+        assertEquals(1, synced)
+
+        val item = container.savedItemRepository.getItem(itemId)!!
+        assertEquals(ProcessingStatus.COMPLETED, item.processingStatus)
+        assertEquals(StageStatus.SKIPPED, item.audioExtractionStatus)
+        assertEquals(StageStatus.SKIPPED, item.transcriptionStatus)
+        assertEquals(StageStatus.SUCCEEDED, item.analysisStatus)
+        assertTrue(item.mediaAvailable)
+
+        val details = container.savedItemRepository.observeDetails(itemId).first()!!
+        assertTrue(details.isMediaAvailable)
+        val stageMap = details.stages.associateBy { it.stage }
+        assertEquals(StageStatus.SKIPPED, stageMap[ProcessingStage.AUDIO_EXTRACTION]?.status)
+        assertEquals(StageStatus.SKIPPED, stageMap[ProcessingStage.TRANSCRIPTION]?.status)
+        assertEquals(StageStatus.SUCCEEDED, stageMap[ProcessingStage.VISUAL_ANALYSIS]?.status)
+        assertEquals(StageStatus.SUCCEEDED, stageMap[ProcessingStage.COMPLETION]?.status)
+    }
+
+    @Test
+    fun syncCompletedJobs_doesNotRegressCompletedNonAiItemOnQueuedManifest() = runTest {
+        val link = InstagramLink(
+            originalUrl = "https://www.instagram.com/reel/NonAiSettled/",
+            normalizedUrl = "https://www.instagram.com/reel/NonAiSettled",
+            shortcode = "NonAiSettled",
+            contentType = ContentType.REEL,
+        )
+        val outcome = container.savedItemRepository.saveLink(link, source = SaveSource.SHARE)
+        val itemId = (outcome as LinkSaveOutcome.Saved).itemId
+
+        val completedNoAi = CloudJobManifest(
+            itemId = itemId,
+            source = "SHARE",
+            originalUrl = link.originalUrl,
+            status = "COMPLETED",
+            generation = 1,
+            projectionVersion = 5L,
+            media = CloudMediaInfo("reel.mp4", "video/mp4", "drive_vid_1", 1024L, 5000L),
+            stages = CloudStageStates(
+                acquisition = "SUCCEEDED",
+                audioExtraction = "SUCCEEDED",
+                transcription = "SUCCEEDED",
+                geminiAnalysis = "NOT_CONFIGURED",
+            ),
+            results = CloudJobResults(transcript = "Spoken audio text", analysis = null),
+            createdAt = container.clock.now(),
+            updatedAt = container.clock.now(),
+        )
+        container.fakeCloudClient.jobs[itemId] = completedNoAi
+        assertEquals(1, container.cloudSyncRepository.syncCompletedJobs())
+        assertEquals(ProcessingStatus.COMPLETED, container.savedItemRepository.getItem(itemId)!!.processingStatus)
+
+        // Stale QUEUED manifest appears at same generation
+        container.fakeCloudClient.jobs[itemId] = completedNoAi.copy(status = "QUEUED", projectionVersion = 6L)
+        container.cloudSyncRepository.syncCompletedJobs()
+        assertEquals(ProcessingStatus.COMPLETED, container.savedItemRepository.getItem(itemId)!!.processingStatus)
+    }
 }

@@ -97,6 +97,34 @@ class TestDiagnoseDriveQueue(unittest.TestCase):
         self.assertFalse(service.files().delete.called)
         self.assertFalse(service.files().update.called)
 
+    def test_run_diagnostics_reports_duplicate_manifests(self):
+        service = MagicMock()
+        service.files().list.return_value.execute.side_effect = [
+            {"files": [{"id": "root-123", "name": "Reelix_Vault"}]},
+            {"files": [{"id": "jobs-456", "name": "jobs"}]},
+            {"files": [
+                {"id": "f1", "name": "uuid-dup.json", "modifiedTime": "2026-11-25T10:00:00Z"},
+                {"id": "f2", "name": "uuid-dup.json", "modifiedTime": "2026-11-25T10:05:00Z"},
+            ]},
+            {"files": [
+                {"id": "f1", "name": "uuid-dup.json"},
+                {"id": "f2", "name": "uuid-dup.json"},
+            ]},
+        ]
+        service.files().get.return_value.execute.return_value = {
+            "id": "root-123",
+            "name": "Reelix_Vault",
+            "mimeType": "application/vnd.google-apps.folder",
+            "trashed": False,
+        }
+        m1 = json.dumps({"item_id": "uuid-dup", "status": "QUEUED"}).encode("utf-8")
+        m2 = json.dumps({"item_id": "uuid-dup", "status": "COMPLETED"}).encode("utf-8")
+        service.files().get_media.return_value.execute.side_effect = [m1, m2]
+
+        report = run_diagnostics(service=service, gdrive_folder_id="root-123")
+        self.assertEqual("COMPLETED", report["status"])
+        self.assertEqual({"uuid-dup": 2}, report["duplicate_manifests"])
+
 
 if __name__ == "__main__":
     unittest.main()

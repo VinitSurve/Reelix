@@ -52,6 +52,11 @@ class TestConfig(unittest.TestCase):
         with self.assertRaises(ValueError):
             WorkerConfig.from_env()
 
+    @patch.dict(os.environ, {"REELIX_MOCK_MODE": "1", "MOCK_STORAGE": "0"}, clear=True)
+    def test_from_env_supports_reelix_mock_mode(self):
+        config = WorkerConfig.from_env()
+        self.assertTrue(config.mock_mode)
+
 
 if __name__ == "__main__":
     unittest.main()

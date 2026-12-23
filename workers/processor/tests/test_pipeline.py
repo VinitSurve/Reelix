@@ -1454,6 +1454,50 @@ class TestPipeline(unittest.TestCase):
         self.assertEqual(StageStatus.SUCCEEDED, updated.stages.gemini_analysis)
         self.assertIn("Slide 1: AI", updated.results.ocr_text)
 
+    def test_run_batch_reconciles_folded_completed_stale_queued_projection(self):
+        """Stale QUEUED projection whose transition log already reached COMPLETED must reconcile cleanly without failing batch."""
+        from workers.processor.src.models import TransitionRecord, TransitionType
+
+        item_id = "stale-queued-completed-log"
+        stale_job = JobManifest(
+            item_id=item_id,
+            source="URL",
+            original_url="https://www.instagram.com/reel/StaleQueued/",
+            status=JobStatus.QUEUED,
+            generation=1,
+            version=1,
+            created_at=1000,
+            updated_at=2000,
+        )
+        self.storage.update_job(stale_job)
+
+        completed_transition = TransitionRecord(
+            item_id=item_id,
+            generation=1,
+            attempt_epoch=1,
+            transition_seq=1,
+            transition_type=TransitionType.COMPLETED,
+            attempt_id="prev-runner",
+            created_at=3000,
+        )
+        self.storage.append_transition(completed_transition)
+
+        pipeline = CloudProcessingPipeline(
+            config=self.config,
+            storage=self.storage,
+            downloader=FakeDownloader(),
+            audio_extractor=FakeExtractor(),
+            transcriber=FakeTranscriber(),
+            gemini_analyzer=FakeAnalyzer(),
+        )
+        summary = pipeline.run_batch()
+        self.assertEqual(1, summary.processed)
+        self.assertEqual(1, summary.succeeded)
+        self.assertEqual(0, summary.failed)
+        updated = self.storage.get_job(item_id)
+        self.assertEqual(JobStatus.COMPLETED, updated.status)
+
+
 if __name__ == "__main__":
     unittest.main()
 

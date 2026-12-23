@@ -206,6 +206,7 @@ data class ItemDetails(
     // Multi-media (v4)
     val postType: String = "REEL",
     val mediaItems: List<MediaItemInfo> = emptyList(),
+    val mediaAvailable: Boolean = false,
 ) {
     val displayTitle: String?
         get() = userTitle?.takeIf { it.isNotBlank() }
@@ -216,7 +217,7 @@ data class ItemDetails(
     val effectiveTranscript: String?
         get() = userTranscript?.takeIf { it.isNotBlank() } ?: generatedTranscript?.takeIf { it.isNotBlank() }
 
-    val isMediaAvailable: Boolean get() = mediaInfo?.fileExists == true
+    val isMediaAvailable: Boolean get() = mediaAvailable || mediaInfo?.fileExists == true
     val isTranscribed: Boolean get() = transcriptionStatus == StageStatus.SUCCEEDED
     val isAiEnriched: Boolean get() = analysisStatus == StageStatus.SUCCEEDED
     val isNeedsAttention: Boolean get() = processingStatus == ProcessingStatus.NEEDS_ATTENTION

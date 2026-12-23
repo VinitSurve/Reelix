@@ -66,8 +66,15 @@ class ShareReceiverActivity : ComponentActivity() {
 
     private sealed interface ShareUiState {
         data object Saving : ShareUiState
-        data class Result(val result: ShareSaveResult) : ShareUiState
-        data class CopySaved(val itemId: String, val link: InstagramLink) : ShareUiState
+        data class Result(
+            val result: ShareSaveResult,
+            val cloudStatusNote: String? = null,
+        ) : ShareUiState
+        data class CopySaved(
+            val itemId: String,
+            val link: InstagramLink,
+            val cloudStatusNote: String? = null,
+        ) : ShareUiState
     }
 
     private val uiState = MutableStateFlow<ShareUiState>(ShareUiState.Saving)
@@ -112,13 +119,24 @@ class ShareReceiverActivity : ComponentActivity() {
         val container = (application as ReelixApplication).container
         val intake = container.shareIntakeUseCase
         lifecycleScope.launch {
+            var cloudNote: String? = null
             val result = withContext(NonCancellable) {
                 val res = intake.handleIntent(incoming)
                 // Immediately offload to cloud without waiting for WorkManager delay
-                runCatching { container.cloudSyncRepository?.uploadPendingDueItems(limit = 5) }
+                val cloudRepo = container.cloudSyncRepository
+                val cloudEnabled = runCatching { container.settingsRepository.current().cloudProcessingEnabled }.getOrDefault(false)
+                if (cloudEnabled) {
+                    val uploaded = runCatching { cloudRepo.uploadPendingDueItems(limit = 5) }.getOrElse { 0 }
+                    val err = cloudRepo.consumeLastUploadError()
+                    cloudNote = when {
+                        !err.isNullOrBlank() -> "Saved locally. Cloud offload deferred: $err"
+                        uploaded > 0 -> "Saved locally & offloaded to Google Drive queue."
+                        else -> "Saved locally & queued for cloud sync."
+                    }
+                }
                 res
             }
-            uiState.value = ShareUiState.Result(result)
+            uiState.value = ShareUiState.Result(result, cloudNote)
         }
     }
 
@@ -126,13 +144,24 @@ class ShareReceiverActivity : ComponentActivity() {
         val container = (application as ReelixApplication).container
         val intake = container.shareIntakeUseCase
         lifecycleScope.launch {
+            var cloudNote: String? = null
             val outcome = withContext(NonCancellable) {
                 val res = intake.saveAnotherCopy(link, source = SaveSource.SHARE)
-                runCatching { container.cloudSyncRepository?.uploadPendingDueItems(limit = 5) }
+                val cloudRepo = container.cloudSyncRepository
+                val cloudEnabled = runCatching { container.settingsRepository.current().cloudProcessingEnabled }.getOrDefault(false)
+                if (cloudEnabled) {
+                    val uploaded = runCatching { cloudRepo.uploadPendingDueItems(limit = 5) }.getOrElse { 0 }
+                    val err = cloudRepo.consumeLastUploadError()
+                    cloudNote = when {
+                        !err.isNullOrBlank() -> "Saved locally. Cloud offload deferred: $err"
+                        uploaded > 0 -> "Offloaded to Google Drive queue."
+                        else -> "Queued for cloud sync."
+                    }
+                }
                 res
             }
             if (outcome is LinkSaveOutcome.Saved) {
-                uiState.value = ShareUiState.CopySaved(outcome.itemId, outcome.link)
+                uiState.value = ShareUiState.CopySaved(outcome.itemId, outcome.link, cloudNote)
             }
         }
     }
@@ -215,7 +244,7 @@ class ShareReceiverActivity : ComponentActivity() {
                             )
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                text = "Queued for background processing.",
+                                text = state.cloudStatusNote ?: "Queued for background processing.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -232,6 +261,7 @@ class ShareReceiverActivity : ComponentActivity() {
 
                         is ShareUiState.Result -> ResultCardBody(
                             result = state.result,
+                            cloudStatusNote = state.cloudStatusNote,
                             onOpenInReelix = onOpenInReelix,
                             onSaveAnotherCopy = onSaveAnotherCopy,
                             onDismiss = onDismiss,
@@ -245,6 +275,7 @@ class ShareReceiverActivity : ComponentActivity() {
     @Composable
     private fun ResultCardBody(
         result: ShareSaveResult,
+        cloudStatusNote: String?,
         onOpenInReelix: (String?) -> Unit,
         onSaveAnotherCopy: (InstagramLink) -> Unit,
         onDismiss: () -> Unit,
@@ -375,7 +406,7 @@ class ShareReceiverActivity : ComponentActivity() {
                     )
                     Spacer(Modifier.height(6.dp))
                     val subtitle = buildString {
-                        append("Queued locally for background enrichment.")
+                        append(cloudStatusNote ?: "Queued locally for background enrichment.")
                         if (duplicates.isNotEmpty()) {
                             append(" (${duplicates.size} already saved skipped.)")
                         }

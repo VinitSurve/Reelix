@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import enum
+import hashlib
 import io
 import json
 import logging
 import os
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from ..config import WorkerConfig
 from ..models import (
@@ -26,6 +29,103 @@ logger = logging.getLogger(__name__)
 
 # Scopes: drive.file grants access ONLY to files created or opened by the app
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
+
+
+class DriveAuthErrorKind(str, enum.Enum):
+    """Classified Google Drive authentication and authorization failures."""
+    MISSING_CREDENTIALS = "MISSING_CREDENTIALS"
+    INVALID_GRANT_EXPIRED_OR_REVOKED = "INVALID_GRANT_EXPIRED_OR_REVOKED"
+    CLIENT_MISMATCH = "CLIENT_MISMATCH"
+    INSUFFICIENT_SCOPE = "INSUFFICIENT_SCOPE"
+    VAULT_NOT_FOUND = "VAULT_NOT_FOUND"
+    VAULT_ACCESS_DENIED = "VAULT_ACCESS_DENIED"
+    TRANSIENT_NETWORK = "TRANSIENT_NETWORK"
+    UNKNOWN = "UNKNOWN"
+
+
+class DriveAuthError(ValueError):
+    """Structured Drive authentication error preserving ValueError compatibility without leaking secrets."""
+
+    def __init__(self, kind: DriveAuthErrorKind, message: str):
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+
+
+@dataclass
+class DriveHealthReport:
+    """Result of verifying real OAuth refresh + Drive API access + Vault permissions (zero secrets)."""
+    ok: bool
+    auth_mode: str = "none"
+    error_kind: Optional[DriveAuthErrorKind] = None
+    message: str = ""
+    user_email_masked: Optional[str] = None
+    vault_folder_masked: Optional[str] = None
+    vault_name: Optional[str] = None
+    jobs_folder_ok: bool = False
+    is_retryable: bool = False
+
+
+def mask_identifier(val: Optional[str]) -> str:
+    """Masks IDs/emails safely so logs never expose full identifiers or secrets."""
+    if not val:
+        return "<not set>"
+    clean = val.strip()
+    if "@" in clean:
+        local, domain = clean.split("@", 1)
+        prefix = local[:2] if len(local) >= 2 else "*"
+        return f"{prefix}***@{domain}"
+    if len(clean) <= 8:
+        return "***"
+    return f"{clean[:4]}...{clean[-4:]}"
+
+
+def classify_oauth_error(err: Exception) -> Tuple[DriveAuthErrorKind, str]:
+    """Classifies Google OAuth refresh and Drive API errors without including tokens or secrets."""
+    raw = str(err or "")
+    low = raw.lower()
+
+    if "invalid_grant" in low:
+        if "expired" in low or "revoked" in low:
+            detail = (
+                "Google OAuth refresh token has expired or been revoked (invalid_grant). "
+                "Note: If the GCP OAuth consent screen publishing status is 'Testing', refresh tokens "
+                "expire automatically every 7 days. Publish the consent screen to 'In production' and "
+                "regenerate GDRIVE_REFRESH_TOKEN via workers/processor/scripts/refresh_and_update_github_secret.py."
+            )
+        else:
+            detail = (
+                "Google OAuth token refresh rejected with 'invalid_grant'. Common causes: "
+                "(1) the 7-day 'Testing' mode refresh token expired, (2) user revoked access, or "
+                "(3) GDRIVE_REFRESH_TOKEN was issued for a different GDRIVE_CLIENT_ID / GDRIVE_CLIENT_SECRET pair. "
+                "Verify GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET, and GDRIVE_REFRESH_TOKEN match the same client."
+            )
+        return DriveAuthErrorKind.INVALID_GRANT_EXPIRED_OR_REVOKED, detail
+
+    if "invalid_client" in low or "unauthorized_client" in low or "deleted_client" in low:
+        return (
+            DriveAuthErrorKind.CLIENT_MISMATCH,
+            "Google OAuth client credentials rejected (invalid_client / unauthorized_client). "
+            "Verify GDRIVE_CLIENT_ID and GDRIVE_CLIENT_SECRET match the Desktop OAuth client in GCP.",
+        )
+
+    if "insufficient" in low or "access_denied" in low or "insufficientpermissions" in low:
+        return (
+            DriveAuthErrorKind.INSUFFICIENT_SCOPE,
+            "Google Drive token lacks required permissions/scope (expected https://www.googleapis.com/auth/drive.file).",
+        )
+
+    if any(tok in low for tok in ("timed out", "timeout", "connection", "name resolution", "temporarily unavailable", "502", "503", "504", "500")):
+        return (
+            DriveAuthErrorKind.TRANSIENT_NETWORK,
+            f"Transient error reaching Google OAuth/Drive service: {type(err).__name__}. Safe to retry.",
+        )
+
+    return (
+        DriveAuthErrorKind.UNKNOWN,
+        f"Google Drive OAuth token refresh failed ({type(err).__name__}). "
+        "Please verify GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET, and GDRIVE_REFRESH_TOKEN.",
+    )
 
 
 class GoogleDriveStorageClient(StorageClient):
@@ -72,10 +172,8 @@ class GoogleDriveStorageClient(StorageClient):
                     creds.refresh(Request())
                     logger.info("Successfully authenticated with Google Drive via user OAuth 2.0")
                 except Exception as refresh_err:
-                    raise ValueError(
-                        f"Google Drive OAuth token refresh failed: {refresh_err}. "
-                        "Please verify GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET, and GDRIVE_REFRESH_TOKEN."
-                    ) from refresh_err
+                    err_kind, err_msg = classify_oauth_error(refresh_err)
+                    raise DriveAuthError(err_kind, err_msg) from refresh_err
 
             # 2. Secondary: Service Account (for Workspace Shared Drives only)
             elif self.config.gdrive_service_account_json:
@@ -94,10 +192,11 @@ class GoogleDriveStorageClient(StorageClient):
                 )
                 logger.info("Authenticating with Google Drive via Service Account file")
             else:
-                raise ValueError(
+                raise DriveAuthError(
+                    DriveAuthErrorKind.MISSING_CREDENTIALS,
                     "No Google Drive credentials configured. For personal Google accounts (My Drive), "
                     "provide GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET, and GDRIVE_REFRESH_TOKEN. "
-                    "For Workspace Shared Drives, provide GDRIVE_SERVICE_ACCOUNT_JSON."
+                    "For Workspace Shared Drives, provide GDRIVE_SERVICE_ACCOUNT_JSON.",
                 )
 
             service = build("drive", "v3", credentials=creds, cache_discovery=False)
@@ -106,6 +205,158 @@ class GoogleDriveStorageClient(StorageClient):
         except ImportError as e:
             logger.error("google-api-python-client or google-auth not installed: %s", e)
             raise
+
+    def verify_auth_and_vault(self, verify_jobs_access: bool = True) -> DriveHealthReport:
+        """Verifies real Google OAuth/Drive API access and vault folder accessibility (read-only, zero secrets)."""
+        has_oauth = bool(
+            self.config.gdrive_refresh_token
+            and self.config.gdrive_client_id
+            and self.config.gdrive_client_secret
+        )
+        has_sa = bool(self.config.gdrive_service_account_json or self.config.gdrive_service_account_path)
+        auth_mode = "oauth2" if has_oauth else ("service_account" if has_sa else "none")
+
+        try:
+            service = self._get_service()
+        except DriveAuthError as e:
+            return DriveHealthReport(
+                ok=False,
+                auth_mode=auth_mode,
+                error_kind=e.kind,
+                message=e.message,
+                vault_folder_masked=mask_identifier(self.folder_id),
+                is_retryable=(e.kind == DriveAuthErrorKind.TRANSIENT_NETWORK),
+            )
+        except Exception as e:
+            err_kind, err_msg = classify_oauth_error(e)
+            return DriveHealthReport(
+                ok=False,
+                auth_mode=auth_mode,
+                error_kind=err_kind,
+                message=err_msg,
+                vault_folder_masked=mask_identifier(self.folder_id),
+                is_retryable=(err_kind == DriveAuthErrorKind.TRANSIENT_NETWORK),
+            )
+
+        # Confirm live API access with about().get()
+        user_email_masked: Optional[str] = None
+        try:
+            about = service.about().get(fields="user(displayName, emailAddress)").execute()
+            user_email = (about.get("user") or {}).get("emailAddress")
+            user_email_masked = mask_identifier(user_email)
+        except Exception as e:
+            status = getattr(getattr(e, "resp", None), "status", None)
+            if status in (401, 403):
+                return DriveHealthReport(
+                    ok=False,
+                    auth_mode=auth_mode,
+                    error_kind=DriveAuthErrorKind.INSUFFICIENT_SCOPE,
+                    message=f"Drive API about.get rejected with HTTP {status}; check drive.file scope.",
+                    vault_folder_masked=mask_identifier(self.folder_id),
+                )
+            err_kind, err_msg = classify_oauth_error(e)
+            return DriveHealthReport(
+                ok=False,
+                auth_mode=auth_mode,
+                error_kind=err_kind,
+                message=err_msg,
+                vault_folder_masked=mask_identifier(self.folder_id),
+                is_retryable=(err_kind == DriveAuthErrorKind.TRANSIENT_NETWORK),
+            )
+
+        # Verify target Vault folder read-only (never create a replacement production vault if folder_id is set)
+        effective_vault = (self.folder_id or "").strip()
+        if not effective_vault:
+            q = "name = 'Reelix_Vault' and mimeType = 'application/vnd.google-apps.folder' and 'root' in parents and trashed = false"
+            res = service.files().list(q=q, fields="files(id, name)").execute()
+            found = res.get("files", [])
+            if not found:
+                return DriveHealthReport(
+                    ok=False,
+                    auth_mode=auth_mode,
+                    error_kind=DriveAuthErrorKind.VAULT_NOT_FOUND,
+                    message="GDRIVE_FOLDER_ID is not set and no existing 'Reelix_Vault' folder was found in Drive root.",
+                    user_email_masked=user_email_masked,
+                    vault_folder_masked="<not set>",
+                )
+            effective_vault = found[0]["id"]
+
+        try:
+            meta = service.files().get(
+                fileId=effective_vault,
+                fields="id, name, mimeType, trashed",
+            ).execute()
+        except Exception as e:
+            status = getattr(getattr(e, "resp", None), "status", None)
+            if status == 404:
+                return DriveHealthReport(
+                    ok=False,
+                    auth_mode=auth_mode,
+                    error_kind=DriveAuthErrorKind.VAULT_NOT_FOUND,
+                    message=(
+                        f"Configured GDRIVE_FOLDER_ID ({mask_identifier(effective_vault)}) was not found (HTTP 404). "
+                        "Either the folder ID is wrong, deleted, or the OAuth token belongs to a different Google account."
+                    ),
+                    user_email_masked=user_email_masked,
+                    vault_folder_masked=mask_identifier(effective_vault),
+                )
+            if status == 403:
+                return DriveHealthReport(
+                    ok=False,
+                    auth_mode=auth_mode,
+                    error_kind=DriveAuthErrorKind.VAULT_ACCESS_DENIED,
+                    message=(
+                        f"Access denied to GDRIVE_FOLDER_ID ({mask_identifier(effective_vault)}) under drive.file scope (HTTP 403). "
+                        "Ensure the OAuth client and user account belong to the same GCP project as Android."
+                    ),
+                    user_email_masked=user_email_masked,
+                    vault_folder_masked=mask_identifier(effective_vault),
+                )
+            err_kind, err_msg = classify_oauth_error(e)
+            return DriveHealthReport(
+                ok=False,
+                auth_mode=auth_mode,
+                error_kind=err_kind,
+                message=err_msg,
+                user_email_masked=user_email_masked,
+                vault_folder_masked=mask_identifier(effective_vault),
+                is_retryable=(err_kind == DriveAuthErrorKind.TRANSIENT_NETWORK),
+            )
+
+        if meta.get("trashed") or meta.get("mimeType") != "application/vnd.google-apps.folder":
+            return DriveHealthReport(
+                ok=False,
+                auth_mode=auth_mode,
+                error_kind=DriveAuthErrorKind.VAULT_NOT_FOUND,
+                message=(
+                    f"Configured GDRIVE_FOLDER_ID ({mask_identifier(effective_vault)}) is trashed or not a folder "
+                    f"(trashed={meta.get('trashed')}, mimeType={meta.get('mimeType')})."
+                ),
+                user_email_masked=user_email_masked,
+                vault_folder_masked=mask_identifier(effective_vault),
+            )
+
+        jobs_ok = True
+        if verify_jobs_access:
+            try:
+                q_jobs = (
+                    f"name = 'jobs' and mimeType = 'application/vnd.google-apps.folder' "
+                    f"and '{effective_vault}' in parents and trashed = false"
+                )
+                service.files().list(q=q_jobs, fields="files(id)", pageSize=5).execute()
+            except Exception:
+                jobs_ok = False
+
+        return DriveHealthReport(
+            ok=jobs_ok,
+            auth_mode=auth_mode,
+            error_kind=None if jobs_ok else DriveAuthErrorKind.VAULT_ACCESS_DENIED,
+            message="Authenticated and verified Drive vault access." if jobs_ok else "Failed listing jobs subfolder.",
+            user_email_masked=user_email_masked,
+            vault_folder_masked=mask_identifier(effective_vault),
+            vault_name=meta.get("name"),
+            jobs_folder_ok=jobs_ok,
+        )
 
     def _ensure_root_folder(self) -> str:
         """Finds or creates the authorized Reelix root folder inside My Drive under drive.file scope."""
@@ -159,7 +410,7 @@ class GoogleDriveStorageClient(StorageClient):
         return created["id"]
 
     def list_queued_jobs(self, limit: int = 5) -> List[JobManifest]:
-        """Lists jobs that are in QUEUED, WAITING_RETRY, or stale PROCESSING state with full pagination."""
+        """Lists jobs that are in QUEUED, WAITING_RETRY, or stale PROCESSING state with duplicate-name deduplication."""
         service = self._get_service()
         jobs_folder = self._ensure_subfolder("jobs")
 
@@ -167,6 +418,7 @@ class GoogleDriveStorageClient(StorageClient):
         now_ms = int(time.time() * 1000)
         default_lease_ms = self.config.lease_timeout_ms
         manifests: List[JobManifest] = []
+        raw_files: List[Dict[str, object]] = []
         page_token = None
 
         while True:
@@ -181,46 +433,81 @@ class GoogleDriveStorageClient(StorageClient):
 
             for f in res.get("files", []):
                 file_name = f.get("name", "")
-                if not file_name.endswith(".json"):
-                    continue
-                try:
-                    content = self._download_bytes(f["id"])
-                    manifest = JobManifest.from_json(content.decode("utf-8"))
-                    if f.get("etag"):
-                        manifest.etag = f["etag"]
-
-                    # Eligibility check:
-                    # 1. New jobs
-                    if manifest.status == JobStatus.QUEUED:
-                        manifests.append(manifest)
-                    # 2. Retrying jobs (respect next_retry_at backoff delay)
-                    elif manifest.status == JobStatus.WAITING_RETRY:
-                        if manifest.next_retry_at is None or now_ms >= manifest.next_retry_at:
-                            manifests.append(manifest)
-                        else:
-                            logger.info(
-                                "Job %s in WAITING_RETRY is not yet due (now=%d, next_retry_at=%d); skipping",
-                                manifest.item_id, now_ms, manifest.next_retry_at
-                            )
-                    # 3. Stale processing jobs whose lease expired
-                    elif manifest.status == JobStatus.PROCESSING:
-                        lease_timeout = manifest.lease_timeout_ms or default_lease_ms
-                        if manifest.claimed_at and (now_ms - manifest.claimed_at) > lease_timeout:
-                            logger.warning(
-                                "Found stale processing job %s (claimed by %s at %d, lease %d ms expired); adding to queue",
-                                manifest.item_id, manifest.claimed_by, manifest.claimed_at, lease_timeout
-                            )
-                            manifests.append(manifest)
-
-                    if len(manifests) >= limit:
-                        return manifests
-                except Exception as e:
-                    logger.warning("Failed to parse manifest %s: %s", f["name"], e)
-                    continue
+                if file_name.endswith(".json"):
+                    raw_files.append(f)
 
             page_token = res.get("nextPageToken")
             if not page_token:
                 break
+
+        # Google Drive allows multiple files with the exact same name in a folder.
+        # Keep only the canonical newest copy per manifest filename so stale duplicate QUEUED
+        # files cannot override newer COMPLETED manifests or re-run settled jobs every cron cycle.
+        latest_by_name: Dict[str, Dict[str, object]] = {}
+        for f in raw_files:
+            fname = str(f.get("name", ""))
+            existing_f = latest_by_name.get(fname)
+            if existing_f is None:
+                latest_by_name[fname] = f
+            else:
+                mod_new = str(f.get("modifiedTime") or "")
+                mod_old = str(existing_f.get("modifiedTime") or "")
+                if mod_new >= mod_old:
+                    logger.warning(
+                        "Duplicate manifest '%s' in Drive jobs folder (keeping newest mod=%s over stale mod=%s)",
+                        fname,
+                        mod_new,
+                        mod_old,
+                    )
+                    latest_by_name[fname] = f
+                else:
+                    logger.warning(
+                        "Ignoring stale duplicate manifest '%s' in Drive jobs folder (mod=%s < %s)",
+                        fname,
+                        mod_new,
+                        mod_old,
+                    )
+
+        canonical_files = sorted(
+            latest_by_name.values(),
+            key=lambda x: str(x.get("modifiedTime") or ""),
+        )
+
+        for f in canonical_files:
+            try:
+                content = self._download_bytes(str(f["id"]))
+                manifest = JobManifest.from_json(content.decode("utf-8"))
+                if f.get("etag"):
+                    manifest.etag = str(f["etag"])
+
+                # Eligibility check:
+                # 1. New jobs
+                if manifest.status == JobStatus.QUEUED:
+                    manifests.append(manifest)
+                # 2. Retrying jobs (respect next_retry_at backoff delay)
+                elif manifest.status == JobStatus.WAITING_RETRY:
+                    if manifest.next_retry_at is None or now_ms >= manifest.next_retry_at:
+                        manifests.append(manifest)
+                    else:
+                        logger.info(
+                            "Job %s in WAITING_RETRY is not yet due (now=%d, next_retry_at=%d); skipping",
+                            manifest.item_id, now_ms, manifest.next_retry_at
+                        )
+                # 3. Stale processing jobs whose lease expired
+                elif manifest.status == JobStatus.PROCESSING:
+                    lease_timeout = manifest.lease_timeout_ms or default_lease_ms
+                    if manifest.claimed_at and (now_ms - manifest.claimed_at) > lease_timeout:
+                        logger.warning(
+                            "Found stale processing job %s (claimed by %s at %d, lease %d ms expired); adding to queue",
+                            manifest.item_id, manifest.claimed_by, manifest.claimed_at, lease_timeout
+                        )
+                        manifests.append(manifest)
+
+                if len(manifests) >= limit:
+                    return manifests
+            except Exception as e:
+                logger.warning("Failed to parse manifest %s: %s", f.get("name"), e)
+                continue
 
         return manifests
 
@@ -230,7 +517,11 @@ class GoogleDriveStorageClient(StorageClient):
         filename = f"{item_id}.json"
 
         query = f"'{jobs_folder}' in parents and name = '{filename}' and trashed = false"
-        res = service.files().list(q=query, fields="files(id, name, modifiedTime, version)").execute()
+        res = service.files().list(
+            q=query,
+            fields="files(id, name, modifiedTime, version)",
+            orderBy="modifiedTime desc",
+        ).execute()
         files = res.get("files", [])
         if not files:
             return None
@@ -258,7 +549,11 @@ class GoogleDriveStorageClient(StorageClient):
         actual_runner = runner_id or self.config.runner_id
 
         query = f"'{jobs_folder}' in parents and name = '{filename}' and trashed = false"
-        res = service.files().list(q=query, fields="files(id, name, modifiedTime, version)").execute()
+        res = service.files().list(
+            q=query,
+            fields="files(id, name, modifiedTime, version)",
+            orderBy="modifiedTime desc",
+        ).execute()
         files = res.get("files", [])
         if not files:
             logger.warning("Cannot claim job %s: file not found in jobs folder", job.item_id)
@@ -369,7 +664,11 @@ class GoogleDriveStorageClient(StorageClient):
 
         # Check if already exists
         query = f"'{jobs_folder}' in parents and name = '{filename}' and trashed = false"
-        res = service.files().list(q=query, fields="files(id, name, modifiedTime, version)").execute()
+        res = service.files().list(
+            q=query,
+            fields="files(id, name, modifiedTime, version)",
+            orderBy="modifiedTime desc",
+        ).execute()
         files = res.get("files", [])
 
         if files:
@@ -730,13 +1029,21 @@ class GoogleDriveStorageClient(StorageClient):
         local_size = local_media_path.stat().st_size if local_media_path.exists() else 0
         service = self._get_service()
         media_folder = self._ensure_subfolder("media")
-        ext = Path(original_file_name).suffix if original_file_name else ".mp4"
+        orig_path = Path(original_file_name) if original_file_name else local_media_path
+        ext = orig_path.suffix if orig_path.suffix else ".mp4"
+        slide_suffix = ""
+        if orig_path.stem.startswith(f"{item_id}_") and orig_path.stem != item_id:
+            cand = orig_path.stem[len(item_id):]
+            if cand.lstrip("_").isdigit():
+                slide_suffix = cand
         if attempt_epoch > 1:
-            filename = f"{item_id}_gen{generation}_e{attempt_epoch}{ext}"
+            filename = f"{item_id}_gen{generation}_e{attempt_epoch}{slide_suffix}{ext}"
         elif generation > 1:
-            filename = f"{item_id}_gen{generation}{ext}"
+            filename = f"{item_id}_gen{generation}{slide_suffix}{ext}"
+        elif slide_suffix:
+            filename = original_file_name or f"{item_id}{slide_suffix}{ext}"
         else:
-            filename = original_file_name or f"{item_id}.mp4"
+            filename = original_file_name or f"{item_id}{ext}"
 
         # Check for existing artifact with pagination and SHA-256 verification
         query = f"'{media_folder}' in parents and name = '{filename}' and trashed = false"

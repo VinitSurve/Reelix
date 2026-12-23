@@ -186,6 +186,17 @@ class RoomMigrationTest {
         assertTrue(columns.contains("lastSyncedAttemptEpoch"))
         assertTrue(columns.contains("lastSyncedProjectionVersion"))
 
+        // Execute MIGRATION_3_4
+        ReelixDatabase.MIGRATION_3_4.migrate(v1Db)
+
+        val cursorV4 = v1Db.query("SELECT id, postType, mediaItemCount, mediaItemsJson FROM `saved_items` WHERE id = 'v1_item_1'")
+        assertTrue(cursorV4.moveToFirst())
+        assertEquals("v1_item_1", cursorV4.getString(0))
+        assertEquals("REEL", cursorV4.getString(1))
+        assertEquals(1, cursorV4.getInt(2))
+        assertTrue(cursorV4.isNull(3))
+        cursorV4.close()
+
         v1Db.close()
     }
 }

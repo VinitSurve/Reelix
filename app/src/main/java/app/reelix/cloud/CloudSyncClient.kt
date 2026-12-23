@@ -417,6 +417,13 @@ class GoogleDriveCloudClient(
                 val createMeta = JSONObject().apply {
                     put("name", fileName)
                     put("parents", org.json.JSONArray().put(jobsFolderId))
+                    put(
+                        "appProperties",
+                        JSONObject().apply {
+                            put("reelix_item_id", manifest.itemId)
+                            put("reelix_type", "manifest")
+                        },
+                    )
                 }
                 val boundary = "ReelixJobBoundary${System.currentTimeMillis()}"
                 val body = "--$boundary\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n$createMeta\r\n" +
@@ -499,7 +506,7 @@ class GoogleDriveCloudClient(
             var pageToken: String? = null
             do {
                 val pageQuery = if (pageToken != null) "&pageToken=$pageToken" else ""
-                val listUrl = "https://www.googleapis.com/drive/v3/files?q='${jobsFolderId}'+in+parents+and+trashed=false&fields=nextPageToken,files(id,name)&pageSize=50$pageQuery"
+                val listUrl = "https://www.googleapis.com/drive/v3/files?q='${jobsFolderId}'+in+parents+and+trashed=false&orderBy=modifiedTime+desc&fields=nextPageToken,files(id,name)&pageSize=50$pageQuery"
                 fun buildListReq(tok: String) = Request.Builder()
                     .url(listUrl)
                     .addHeader("Authorization", "Bearer $tok")
@@ -531,7 +538,7 @@ class GoogleDriveCloudClient(
                 }
             } while (pageToken != null)
 
-            val settled = mutableListOf<CloudJobManifest>()
+            val settledByItem = LinkedHashMap<String, CloudJobManifest>()
             for ((id, name) in files) {
                 if (!name.endsWith(".json")) continue
                 val contentUrl = "https://www.googleapis.com/drive/v3/files/$id?alt=media"
@@ -551,12 +558,15 @@ class GoogleDriveCloudClient(
                         val manifest = CloudJobManifest.fromJson(body)
                         // Return settled & active manifests (COMPLETED, PARTIAL, FAILED, WAITING_RETRY, PROCESSING, QUEUED) for honest synchronization
                         if (manifest.status in listOf("COMPLETED", "PARTIAL", "FAILED", "WAITING_RETRY", "PROCESSING", "QUEUED")) {
-                            settled.add(manifest)
+                            val existing = settledByItem[manifest.itemId]
+                            if (existing == null || isManifestHigherPriority(manifest, existing)) {
+                                settledByItem[manifest.itemId] = manifest
+                            }
                         }
                     }
                 }
             }
-            settled
+            settledByItem.values.toList()
         } catch (e: Exception) {
             ReelixLog.w("Failed to list completed jobs from Drive", e)
             emptyList()
@@ -1027,10 +1037,26 @@ class GoogleDriveCloudClient(
         }
     }
 
+    private fun isManifestHigherPriority(candidate: CloudJobManifest, existing: CloudJobManifest): Boolean {
+        if (candidate.generation != existing.generation) return candidate.generation > existing.generation
+        if (candidate.activeAttemptEpoch != existing.activeAttemptEpoch) return candidate.activeAttemptEpoch > existing.activeAttemptEpoch
+        if (candidate.projectionVersion != existing.projectionVersion) return candidate.projectionVersion > existing.projectionVersion
+        if (candidate.recordRevision != existing.recordRevision) return candidate.recordRevision > existing.recordRevision
+        return statusPriority(candidate.status) > statusPriority(existing.status)
+    }
+
+    private fun statusPriority(status: String): Int = when (status) {
+        "COMPLETED" -> 4
+        "PARTIAL", "FAILED" -> 3
+        "PROCESSING", "WAITING_RETRY" -> 2
+        "QUEUED" -> 1
+        else -> 0
+    }
+
     private suspend fun findFileInFolder(name: String, folderId: String, initialToken: String): String? {
         var token = initialToken
         val q = "name = '$name' and '$folderId' in parents and trashed = false"
-        val url = "https://www.googleapis.com/drive/v3/files?q=${URLEncoder.encode(q, "UTF-8")}&fields=files(id)"
+        val url = "https://www.googleapis.com/drive/v3/files?q=${URLEncoder.encode(q, "UTF-8")}&orderBy=modifiedTime+desc&fields=files(id)"
         fun buildReq(tok: String) = Request.Builder().url(url).addHeader("Authorization", "Bearer $tok").get().build()
         var resp = client.newCall(buildReq(token)).execute()
         if (resp.code == 401 && tokenRefresher != null) {

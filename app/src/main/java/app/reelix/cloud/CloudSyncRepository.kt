@@ -31,6 +31,18 @@ class CloudSyncRepository(
     private val itemDao = db.savedItemDao()
     private val processingDao = db.processingDao()
     private val reprocessMutex = Mutex()
+    private val uploadMutex = Mutex()
+    private val syncMutex = Mutex()
+
+    @Volatile
+    var lastUploadError: String? = null
+        private set
+
+    fun consumeLastUploadError(): String? {
+        val err = lastUploadError
+        lastUploadError = null
+        return err
+    }
 
     suspend fun createOrGetVaultFolder(): Result<String> {
         val result = cloudClient.createOrGetVaultFolder()
@@ -183,10 +195,30 @@ class CloudSyncRepository(
     }
 
     suspend fun uploadPendingItem(itemId: String): Boolean = withContext(Dispatchers.IO) {
-        val item = itemDao.getById(itemId) ?: return@withContext false
+        uploadMutex.withLock {
+            uploadPendingItemLocked(itemId)
+        }
+    }
+
+    private suspend fun uploadPendingItemLocked(itemId: String): Boolean {
+        val item = itemDao.getById(itemId) ?: return false
+        val previousStatus = item.processingStatus
         if (!cloudClient.isConfigured()) {
-            ReelixLog.w("Cloud client is not configured; skipping upload for $itemId")
-            return@withContext false
+            val authErr = settingsRepository.lastDriveAuthError()
+            if (!authErr.isNullOrBlank()) {
+                lastUploadError = authErr
+                if (previousStatus == ProcessingStatus.WAITING_UPLOAD) {
+                    itemDao.updateProcessingStatus(
+                        id = itemId,
+                        status = ProcessingStatus.WAITING_UPLOAD,
+                        nextAttemptAt = clock.now() + 300_000L,
+                        lastError = authErr,
+                        now = clock.now(),
+                    )
+                }
+            }
+            ReelixLog.w("Cloud client is not configured or Drive auth missing; skipping upload for $itemId")
+            return false
         }
 
         // Canonical root folder persistence: if Settings doesn't have folder ID saved, ensure & persist it
@@ -201,14 +233,16 @@ class CloudSyncRepository(
         }
 
         val startNow = clock.now()
-        // Update local status to UPLOADING while media and manifest are in transit
-        itemDao.updateProcessingStatus(
-            id = itemId,
-            status = ProcessingStatus.UPLOADING,
-            nextAttemptAt = null,
-            lastError = null,
-            now = startNow,
-        )
+        // Mark UPLOADING only when transitioning from WAITING_UPLOAD/WAITING_RETRY so QUEUED items don't thrash
+        if (previousStatus != ProcessingStatus.QUEUED) {
+            itemDao.updateProcessingStatus(
+                id = itemId,
+                status = ProcessingStatus.UPLOADING,
+                nextAttemptAt = null,
+                lastError = null,
+                now = startNow,
+            )
+        }
 
         val mediaFile = item.mediaPath?.let { File(it) }?.takeIf { it.exists() }
         var mediaInfo: CloudMediaInfo? = null
@@ -232,15 +266,27 @@ class CloudSyncRepository(
                     )
                 }
                 is CloudUploadResult.Failure -> {
-                    ReelixLog.w("Failed to upload media for item $itemId: ${uploadRes.error}")
+                    val authErr = settingsRepository.lastDriveAuthError()
+                    val reason = if (!authErr.isNullOrBlank()) authErr else "Media upload failed: ${uploadRes.error}"
+                    lastUploadError = reason
+                    ReelixLog.w("Failed to upload media for item $itemId: $reason")
                     itemDao.updateProcessingStatus(
                         id = itemId,
                         status = ProcessingStatus.WAITING_UPLOAD,
                         nextAttemptAt = startNow + 60_000L,
-                        lastError = "Media upload failed: ${uploadRes.error}",
+                        lastError = reason,
                         now = startNow,
                     )
-                    return@withContext false
+                    processingDao.insertEvent(
+                        ProcessingEventEntity(
+                            savedItemId = itemId,
+                            stage = ProcessingStage.ACQUISITION,
+                            status = "UPLOAD_FAILED",
+                            message = reason,
+                            createdAt = startNow,
+                        ),
+                    )
+                    return false
                 }
             }
         }
@@ -249,8 +295,8 @@ class CloudSyncRepository(
         val remoteManifest = cloudClient.fetchJobManifest(itemId)
         if (remoteManifest != null && remoteManifest.status == "COMPLETED") {
             ReelixLog.d("Item $itemId is already COMPLETED on Google Drive; skipping upload and preserving completion")
-            syncCompletedJobs()
-            return@withContext true
+            lastUploadError = null
+            return true
         }
         if (remoteManifest != null && remoteManifest.status == "QUEUED") {
             ReelixLog.d("Item $itemId is already confirmed QUEUED on Google Drive queue; avoiding redundant re-upload")
@@ -262,7 +308,8 @@ class CloudSyncRepository(
                 lastError = null,
                 now = confirmedNow,
             )
-            return@withContext true
+            lastUploadError = null
+            return true
         }
         val manifest = if (remoteManifest != null && remoteManifest.status == "PROCESSING") {
             // Safe resubmit: preserve active status and stage results
@@ -321,40 +368,62 @@ class CloudSyncRepository(
                     createdAt = confirmedNow,
                 ),
             )
-            return@withContext true
+            lastUploadError = null
+            return true
         } else {
             // Manifest submission failed: restore WAITING_UPLOAD with error and backoff
             val failNow = clock.now()
+            val authErr = settingsRepository.lastDriveAuthError()
+            val errMsg = if (!authErr.isNullOrBlank()) authErr else "Failed to submit job manifest to Google Drive queue"
+            lastUploadError = errMsg
             itemDao.updateProcessingStatus(
                 id = itemId,
                 status = ProcessingStatus.WAITING_UPLOAD,
                 nextAttemptAt = failNow + 60_000L,
-                lastError = "Failed to submit job manifest to Google Drive queue",
+                lastError = errMsg,
                 now = failNow,
             )
-            return@withContext false
+            processingDao.insertEvent(
+                ProcessingEventEntity(
+                    savedItemId = itemId,
+                    stage = ProcessingStage.ACQUISITION,
+                    status = "UPLOAD_FAILED",
+                    message = errMsg,
+                    createdAt = failNow,
+                ),
+            )
+            return false
         }
     }
 
     suspend fun uploadPendingDueItems(limit: Int = 10): Int = withContext(Dispatchers.IO) {
-        if (!cloudClient.isConfigured()) return@withContext 0
-        val now = clock.now()
-        itemDao.resetInterrupted(now)
-        val dueIds = itemDao.dueItemIds(now, limit)
-        var uploaded = 0
-        for (id in dueIds) {
-            val item = itemDao.getById(id)
-            if (item != null && (item.processingStatus == ProcessingStatus.WAITING_UPLOAD || item.processingStatus == ProcessingStatus.QUEUED)) {
-                if (uploadPendingItem(id)) {
-                    uploaded++
+        uploadMutex.withLock {
+            if (!cloudClient.isConfigured()) {
+                val authErr = settingsRepository.lastDriveAuthError()
+                if (!authErr.isNullOrBlank()) {
+                    lastUploadError = authErr
+                }
+                return@withLock 0
+            }
+            val now = clock.now()
+            itemDao.resetInterrupted(now)
+            val dueIds = itemDao.dueItemIds(now, limit)
+            var uploaded = 0
+            for (id in dueIds) {
+                val item = itemDao.getById(id)
+                if (item != null && (item.processingStatus == ProcessingStatus.WAITING_UPLOAD || item.processingStatus == ProcessingStatus.QUEUED)) {
+                    if (uploadPendingItemLocked(id)) {
+                        uploaded++
+                    }
                 }
             }
+            uploaded
         }
-        uploaded
     }
 
     suspend fun syncCompletedJobs(): Int = withContext(Dispatchers.IO) {
-        if (!cloudClient.isConfigured()) return@withContext 0
+        syncMutex.withLock {
+            if (!cloudClient.isConfigured()) return@withLock 0
 
         val completed = cloudClient.listCompletedJobs()
         var syncedCount = 0
@@ -380,8 +449,15 @@ class CloudSyncRepository(
                     return@withTransaction false
                 }
 
-                // Only update if not already marked COMPLETED
-                if (item.processingStatus == ProcessingStatus.COMPLETED && item.analysisStatus == StageStatus.SUCCEEDED && manifest.generation <= item.lastSyncedGeneration) {
+                // Do not re-sync an already settled COMPLETED item at the same (or older) dimensions
+                if (
+                    manifest.status == "COMPLETED" &&
+                    item.processingStatus == ProcessingStatus.COMPLETED &&
+                    manifest.generation <= item.lastSyncedGeneration &&
+                    manifest.activeAttemptEpoch <= item.lastSyncedAttemptEpoch &&
+                    manifest.projectionVersion <= item.lastSyncedProjectionVersion &&
+                    (item.analysisStatus == StageStatus.SUCCEEDED || manifest.stages.geminiAnalysis != "SUCCEEDED")
+                ) {
                     return@withTransaction false
                 }
 
@@ -441,12 +517,18 @@ class CloudSyncRepository(
 
                 if (manifest.stages.audioExtraction == "SUCCEEDED") {
                     itemDao.setAudioExtractionStatus(targetItemId, StageStatus.SUCCEEDED, now)
+                } else if (manifest.stages.audioExtraction == "SKIPPED") {
+                    itemDao.setAudioExtractionStatus(targetItemId, StageStatus.SKIPPED, now)
                 } else if (manifest.stages.audioExtraction == "FAILED") {
                     itemDao.setAudioExtractionStatus(targetItemId, StageStatus.FAILED, now)
                 }
 
-                if (manifest.stages.transcription == "FAILED") {
-                    itemDao.setTranscriptionStatus(targetItemId, StageStatus.FAILED, now)
+                if (manifest.results.transcript == null) {
+                    when (manifest.stages.transcription) {
+                        "SUCCEEDED" -> itemDao.setTranscriptionStatus(targetItemId, StageStatus.SUCCEEDED, now)
+                        "SKIPPED" -> itemDao.setTranscriptionStatus(targetItemId, StageStatus.SKIPPED, now)
+                        "FAILED" -> itemDao.setTranscriptionStatus(targetItemId, StageStatus.FAILED, now)
+                    }
                 }
 
                 // 1b. On-screen Visual Text (OCR) Result (idempotent: avoid duplicate result inserts)
@@ -604,7 +686,12 @@ class CloudSyncRepository(
                         }
                     }
                     "QUEUED" -> {
-                        if (item.processingStatus != ProcessingStatus.QUEUED) {
+                        val shouldUpdateToQueued = item.processingStatus != ProcessingStatus.QUEUED &&
+                            (
+                                manifest.generation > item.lastSyncedGeneration ||
+                                    (item.processingStatus != ProcessingStatus.COMPLETED && item.processingStatus != ProcessingStatus.NEEDS_ATTENTION)
+                                )
+                        if (shouldUpdateToQueued) {
                             itemDao.updateProcessingStatus(
                                 id = targetItemId,
                                 status = ProcessingStatus.QUEUED,
@@ -674,6 +761,12 @@ class CloudSyncRepository(
                         )
                     }
                 }
+                syncStageJobs(
+                    itemId = targetItemId,
+                    manifest = manifest,
+                    hasVisualOcr = !manifest.results.ocrText.isNullOrBlank(),
+                    now = now,
+                )
                 itemDao.updateSyncDimensions(
                     id = targetItemId,
                     gen = maxOf(item.lastSyncedGeneration, manifest.generation),
@@ -689,5 +782,83 @@ class CloudSyncRepository(
         }
 
         syncedCount
+        }
+    }
+
+    private suspend fun syncStageJobs(
+        itemId: String,
+        manifest: CloudJobManifest,
+        hasVisualOcr: Boolean,
+        now: Long,
+    ) {
+        val jobsByStage = processingDao.jobsFor(itemId).associateBy { it.stage }
+        suspend fun updateStage(stage: ProcessingStage, status: StageStatus, error: String? = null, msg: String? = null) {
+            val attempts = jobsByStage[stage]?.attempts ?: 0
+            processingDao.updateJob(
+                itemId = itemId,
+                stage = stage,
+                status = status,
+                attempts = attempts,
+                nextRetryAt = null,
+                lastError = error,
+                message = msg ?: "Synced from cloud (${status.label})",
+                now = now,
+            )
+        }
+
+        val acqStatus = mapCloudStageStatus(manifest.stages.acquisition).let {
+            if (it == StageStatus.PENDING && manifest.status == "COMPLETED") StageStatus.SUCCEEDED else it
+        }
+        updateStage(ProcessingStage.VALIDATION, acqStatus)
+        updateStage(ProcessingStage.ACQUISITION, acqStatus)
+        updateStage(ProcessingStage.METADATA, acqStatus)
+        updateStage(ProcessingStage.MEDIA_VERIFICATION, acqStatus)
+
+        updateStage(ProcessingStage.AUDIO_EXTRACTION, mapCloudStageStatus(manifest.stages.audioExtraction))
+
+        val transcriptStatus = if (manifest.results.transcript != null) {
+            StageStatus.SUCCEEDED
+        } else {
+            mapCloudStageStatus(manifest.stages.transcription)
+        }
+        updateStage(ProcessingStage.TRANSCRIPTION, transcriptStatus)
+
+        val ocrStatus = if (hasVisualOcr) {
+            StageStatus.SUCCEEDED
+        } else {
+            mapCloudStageStatus(manifest.stages.ocr)
+        }
+        updateStage(ProcessingStage.VISUAL_ANALYSIS, ocrStatus)
+
+        val analysisStatus = if (manifest.results.analysis != null) {
+            StageStatus.SUCCEEDED
+        } else {
+            mapCloudStageStatus(manifest.stages.geminiAnalysis)
+        }
+        updateStage(ProcessingStage.ANALYSIS, analysisStatus)
+
+        when (manifest.status) {
+            "COMPLETED" -> {
+                updateStage(ProcessingStage.TAGGING, if (manifest.results.analysis != null) StageStatus.SUCCEEDED else StageStatus.SKIPPED)
+                updateStage(ProcessingStage.INDEXING, StageStatus.SUCCEEDED)
+                updateStage(ProcessingStage.COMPLETION, StageStatus.SUCCEEDED)
+            }
+            "PARTIAL", "FAILED" -> {
+                updateStage(ProcessingStage.COMPLETION, StageStatus.FAILED, error = manifest.errorMessage)
+            }
+            "PROCESSING" -> {
+                updateStage(ProcessingStage.COMPLETION, StageStatus.RUNNING)
+            }
+        }
+    }
+
+    private fun mapCloudStageStatus(cloudStatus: String): StageStatus = when (cloudStatus.uppercase()) {
+        "SUCCEEDED", "DONE" -> StageStatus.SUCCEEDED
+        "RUNNING" -> StageStatus.RUNNING
+        "SKIPPED" -> StageStatus.SKIPPED
+        "NOT_CONFIGURED" -> StageStatus.NOT_CONFIGURED
+        "UNAVAILABLE" -> StageStatus.UNAVAILABLE
+        "FAILED" -> StageStatus.FAILED
+        else -> StageStatus.PENDING
     }
 }

@@ -1213,4 +1213,45 @@ class GoogleDriveAuthTest {
         composeRule.onNodeWithTag("cleanup_probe_button").assertIsDisplayed()
         composeRule.onNodeWithTag("create_cross_client_probe_button").assertDoesNotExist()
     }
+
+    @Test
+    fun invalidGrantRefresh_purgesDeadAccessTokenAndSurfacesClearError() = runTest {
+        val oauthErrorClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(400)
+                    .message("Bad Request")
+                    .body(
+                        """{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"""
+                            .toResponseBody("application/json".toMediaType()),
+                    )
+                    .build()
+            }
+            .build()
+
+        val repo = DataStoreSettingsRepository(
+            dataStore = context.settingsDataStore(),
+            secretStore = secretStore,
+            httpClient = oauthErrorClient,
+            context = context,
+            googleDriveAuthManager = null,
+        )
+        repo.setCloudDriveCredentials(
+            accessToken = "stale_access_token",
+            refreshToken = "1//expired_refresh_token",
+            clientId = "client-id",
+            clientSecret = "client-secret",
+        )
+
+        val refreshed = repo.refreshCloudDriveAccessToken()
+        assertNull(refreshed)
+        val authErr = repo.lastDriveAuthError()
+        assertNotNull(authErr)
+        assertTrue(authErr!!.contains("invalid_grant"))
+        assertTrue(authErr.contains("reconnect Google Drive"))
+        // Dead access token must not be returned for retry loops
+        assertNull(repo.getValidDriveAccessToken())
+    }
 }

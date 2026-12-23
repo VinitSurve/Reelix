@@ -504,6 +504,7 @@ class SettingsViewModel(
 
                 // Step 2: Upload any pending items waiting in local database into Drive jobs queue
                 runCatching { cloudSyncRepository?.uploadPendingDueItems() }
+                val uploadError = cloudSyncRepository?.consumeLastUploadError()
 
                 val current = settingsRepository.current()
 
@@ -529,13 +530,25 @@ class SettingsViewModel(
                             val run = outcome.runInfo
                             if (run != null) {
                                 settingsRepository.recordWorkflowDispatch(run.id, run.htmlUrl)
-                                _feedback.value = "Cloud worker dispatched: Run #${run.id} (${run.status})"
+                                _feedback.value = if (!uploadError.isNullOrBlank()) {
+                                    "Cloud worker dispatched: Run #${run.id} (${run.status}), but local upload hit: $uploadError"
+                                } else {
+                                    "Cloud worker dispatched: Run #${run.id} (${run.status})"
+                                }
                             } else {
-                                _feedback.value = "Cloud worker dispatched successfully on GitHub Actions ($ref)."
+                                _feedback.value = if (!uploadError.isNullOrBlank()) {
+                                    "Cloud worker dispatched on GitHub Actions ($ref), but local upload hit: $uploadError"
+                                } else {
+                                    "Cloud worker dispatched successfully on GitHub Actions ($ref)."
+                                }
                             }
                         }
                         is app.reelix.cloud.WorkflowDispatchResult.Failure -> {
-                            _feedback.value = "Failed to dispatch cloud worker: ${outcome.message}"
+                            _feedback.value = if (!uploadError.isNullOrBlank()) {
+                                "Failed to dispatch cloud worker: ${outcome.message} | Upload error: $uploadError"
+                            } else {
+                                "Failed to dispatch cloud worker: ${outcome.message}"
+                            }
                         }
                     }
                 } else {

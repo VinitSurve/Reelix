@@ -121,7 +121,23 @@ class InstagramPostResolver:
 
         try:
             with self._get_ydl_instance(ydl_opts) as ydl:
-                info = ydl.extract_info(canonical, download=False)
+                try:
+                    info = ydl.extract_info(canonical, download=False)
+                except Exception as first_err:
+                    err_low = str(first_err).lower()
+                    if "no video formats found" in err_low or (
+                        "unsupported url" not in err_low
+                        and any(k in err_low for k in ("carousel", "image", "thumbnails", "no video"))
+                    ):
+                        unprocessed_opts = dict(ydl_opts)
+                        unprocessed_opts["process"] = False
+                        try:
+                            with self._get_ydl_instance(unprocessed_opts) as raw_ydl:
+                                info = raw_ydl.extract_info(canonical, download=False, process=False)
+                        except Exception:
+                            raise first_err
+                    else:
+                        raise first_err
                 if not info or not isinstance(info, dict):
                     return InstagramResolutionResult(
                         status=ResolutionStatus.UNAVAILABLE,
@@ -160,17 +176,27 @@ class InstagramPostResolver:
             for idx, entry in enumerate(entries):
                 if not isinstance(entry, dict):
                     continue
+                formats = entry.get("formats") or []
                 vcodec = entry.get("vcodec")
                 ext = entry.get("ext", "")
-                is_vid = (vcodec and vcodec != "none") or ext in ("mp4", "webm")
+                has_video_fmt = any(
+                    f.get("url") and (f.get("vcodec") not in (None, "none") or f.get("ext") in ("mp4", "webm") or f.get("video_ext") == "mp4")
+                    for f in formats if isinstance(f, dict)
+                )
+                is_vid = (vcodec and vcodec != "none") or ext in ("mp4", "webm") or has_video_fmt
                 m_type = "video" if is_vid else "image"
                 dur_sec = entry.get("duration")
                 dur_ms = int(dur_sec * 1000) if isinstance(dur_sec, (int, float)) else None
+                media_url = entry.get("url")
+                if not media_url and not is_vid:
+                    thumbs = entry.get("thumbnails") or []
+                    if thumbs and isinstance(thumbs[-1], dict):
+                        media_url = thumbs[-1].get("url")
                 items.append(
                     CarouselItem(
                         index=idx,
                         media_type=m_type,
-                        media_url=entry.get("url"),
+                        media_url=media_url,
                         width=entry.get("width"),
                         height=entry.get("height"),
                         duration_ms=dur_ms,
@@ -192,27 +218,31 @@ class InstagramPostResolver:
             )
 
         # 2. Check Single Video vs Single Image
-        vcodec = info.get("vcodec")
-        ext = info.get("ext", "")
-        duration_sec = info.get("duration")
+        single_entry = entries[0] if (entries and isinstance(entries, list) and len(entries) == 1 and isinstance(entries[0], dict)) else info
+        vcodec = info.get("vcodec") if info.get("vcodec") is not None else single_entry.get("vcodec")
+        ext = info.get("ext", "") or single_entry.get("ext", "")
+        duration_sec = info.get("duration") if info.get("duration") is not None else single_entry.get("duration")
         duration_ms = int(duration_sec * 1000) if isinstance(duration_sec, (int, float)) else None
-        width = info.get("width")
-        height = info.get("height")
+        width = info.get("width") or single_entry.get("width")
+        height = info.get("height") or single_entry.get("height")
+        formats = info.get("formats") or single_entry.get("formats") or []
+        has_video_fmt = any(
+            isinstance(f, dict) and f.get("url") and (f.get("vcodec") not in (None, "none") or f.get("ext") in ("mp4", "webm") or f.get("video_ext") == "mp4")
+            for f in formats
+        )
 
-        # If entries has exactly 1 entry, use it
-        single_entry = entries[0] if (entries and isinstance(entries, list) and len(entries) == 1) else info
-        if vcodec is None:
-            vcodec = single_entry.get("vcodec")
-        if ext == "":
-            ext = single_entry.get("ext", "")
-
-        is_video = (vcodec and vcodec != "none") or ext in ("mp4", "webm") or bool(duration_ms)
+        is_video = (vcodec and vcodec != "none") or ext in ("mp4", "webm") or bool(duration_ms) or has_video_fmt
 
         m_type = InstagramMediaType.VIDEO_REEL if is_video else InstagramMediaType.SINGLE_IMAGE
+        media_url = info.get("url") or single_entry.get("url")
+        if not media_url and not is_video:
+            thumbs = info.get("thumbnails") or single_entry.get("thumbnails") or []
+            if thumbs and isinstance(thumbs[-1], dict):
+                media_url = thumbs[-1].get("url")
         single_item = CarouselItem(
             index=0,
             media_type="video" if is_video else "image",
-            media_url=info.get("url"),
+            media_url=media_url,
             width=width,
             height=height,
             duration_ms=duration_ms,

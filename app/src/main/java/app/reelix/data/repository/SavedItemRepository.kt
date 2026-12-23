@@ -291,6 +291,7 @@ class SavedItemRepository(
             generation = item.lastSyncedGeneration,
             postType = item.postType,
             mediaItems = app.reelix.domain.model.MediaItemInfo.listFromJson(item.mediaItemsJson),
+            mediaAvailable = item.mediaAvailable || !item.mediaPath.isNullOrBlank(),
         )
     }
 

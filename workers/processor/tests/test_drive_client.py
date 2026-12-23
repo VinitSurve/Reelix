@@ -912,6 +912,89 @@ class TestDriveClient(unittest.TestCase):
             renewed = self.client.renew_lease("item-renew", "runner-1", job=worker_job)
             self.assertFalse(renewed, "renew_lease must return False when generation has diverged!")
 
+    def test_classify_oauth_error_distinguishes_invalid_grant_and_client_mismatch(self):
+        from workers.processor.src.storage.drive_client import (
+            DriveAuthErrorKind,
+            classify_oauth_error,
+        )
+
+        k1, m1 = classify_oauth_error(RuntimeError("('invalid_grant: Token has been expired or revoked.', {...})"))
+        self.assertEqual(DriveAuthErrorKind.INVALID_GRANT_EXPIRED_OR_REVOKED, k1)
+        self.assertIn("Testing", m1)
+
+        k2, _ = classify_oauth_error(RuntimeError("('invalid_client: The OAuth client was not found.', {...})"))
+        self.assertEqual(DriveAuthErrorKind.CLIENT_MISMATCH, k2)
+
+        k3, _ = classify_oauth_error(TimeoutError("HTTPSConnectionPool timed out"))
+        self.assertEqual(DriveAuthErrorKind.TRANSIENT_NETWORK, k3)
+
+    def test_verify_auth_and_vault_detects_invalid_grant_and_vault_404(self):
+        from google.auth.exceptions import RefreshError
+        from workers.processor.src.storage.drive_client import DriveAuthErrorKind
+
+        oauth_client = GoogleDriveStorageClient(
+            WorkerConfig(
+                gdrive_client_id="cid",
+                gdrive_client_secret="csec",
+                gdrive_refresh_token="rtok",
+                gdrive_folder_id="root-123",
+            )
+        )
+        with patch("google.auth.transport.requests.Request"), \
+             patch("google.oauth2.credentials.Credentials.refresh", side_effect=RefreshError("invalid_grant: Bad Request")):
+            report = oauth_client.verify_auth_and_vault()
+            self.assertFalse(report.ok)
+            self.assertEqual(DriveAuthErrorKind.INVALID_GRANT_EXPIRED_OR_REVOKED, report.error_kind)
+
+    def test_list_queued_jobs_deduplicates_duplicate_drive_files_preserving_newest(self):
+        """Duplicate item.json files in Drive jobs/ must be deduplicated keeping the newest modifiedTime."""
+        mock_service = MagicMock()
+        self.client._service = mock_service
+        self.client._subfolders["jobs"] = "jobs-folder-id"
+
+        mock_files = mock_service.files()
+        # list() ordered ascending; f-old is stale QUEUED, f-new is already COMPLETED
+        mock_files.list().execute.return_value = {
+            "files": [
+                {"id": "f-old", "name": "dup-item.json", "version": 1, "modifiedTime": "2026-11-25T10:00:00Z"},
+                {"id": "f-new", "name": "dup-item.json", "version": 14, "modifiedTime": "2026-11-25T10:05:00Z"},
+            ]
+        }
+
+        completed_manifest = JobManifest(
+            item_id="dup-item",
+            source="URL",
+            status=JobStatus.COMPLETED,
+            version=14,
+            created_at=1000,
+            updated_at=2000,
+        )
+
+        with patch.object(self.client, "_download_bytes", return_value=completed_manifest.to_json().encode("utf-8")) as mock_dl:
+            queued = self.client.list_queued_jobs(limit=10)
+            self.assertEqual([], queued)
+            mock_dl.assert_called_once_with("f-new")
+
+    def test_upload_media_preserves_carousel_slide_index_across_generations(self):
+        import tempfile
+        from pathlib import Path
+
+        mock_service = MagicMock()
+        self.client._service = mock_service
+        self.client._subfolders["media"] = "media-folder-id"
+        mock_service.files().list().execute.return_value = {"files": []}
+        mock_service.files().create().execute.return_value = {"id": "drive-media-slide-2"}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "item_123_2.jpg"
+            p.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 32)
+            with patch("googleapiclient.http.MediaFileUpload"):
+                self.client.upload_media(p, "item_123", generation=2, attempt_epoch=1)
+
+        create_kwargs = mock_service.files().create.call_args.kwargs
+        body = create_kwargs["body"]
+        self.assertEqual("item_123_gen2_2.jpg", body["name"])
+
 
 if __name__ == "__main__":
     unittest.main()

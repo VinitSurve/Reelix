@@ -54,6 +54,8 @@ interface SettingsRepository {
     suspend fun invalidateCloudDriveAccessToken() {
         clearCloudDriveCredentials()
     }
+    fun lastDriveAuthError(): String? = null
+    suspend fun clearDriveAuthError() {}
     suspend fun refreshCloudDriveAccessToken(): String?
     suspend fun getValidDriveAccessToken(): String?
     suspend fun saveTestProbe(folderId: String, fileId: String, folderName: String) {
@@ -92,6 +94,18 @@ class DataStoreSettingsRepository(
     private val context: Context? = null,
     private val googleDriveAuthManager: app.reelix.cloud.GoogleDriveAuthManager? = null,
 ) : SettingsRepository {
+    @Volatile
+    private var lastAuthErrorMessage: String? = null
+
+    @Volatile
+    private var permanentRefreshFailure: Boolean = false
+
+    override fun lastDriveAuthError(): String? = lastAuthErrorMessage
+
+    override suspend fun clearDriveAuthError() {
+        lastAuthErrorMessage = null
+        permanentRefreshFailure = false
+    }
 
     private object Keys {
         val autoProcess = booleanPreferencesKey("auto_process")
@@ -234,15 +248,20 @@ class DataStoreSettingsRepository(
         clientId: String?,
         clientSecret: String?,
     ) {
+        val now = System.currentTimeMillis()
         if (accessToken.isNullOrBlank()) {
             secretStore.remove(CLOUD_DRIVE_TOKEN_ALIAS)
         } else {
             secretStore.put(CLOUD_DRIVE_TOKEN_ALIAS, accessToken.trim())
+            lastAuthErrorMessage = null
+            permanentRefreshFailure = false
         }
         if (refreshToken.isNullOrBlank()) {
             secretStore.remove(CLOUD_DRIVE_REFRESH_TOKEN_ALIAS)
         } else {
             secretStore.put(CLOUD_DRIVE_REFRESH_TOKEN_ALIAS, refreshToken.trim())
+            lastAuthErrorMessage = null
+            permanentRefreshFailure = false
         }
         if (clientId.isNullOrBlank()) {
             secretStore.remove(CLOUD_DRIVE_CLIENT_ID_ALIAS)
@@ -254,9 +273,14 @@ class DataStoreSettingsRepository(
         } else {
             secretStore.put(CLOUD_DRIVE_CLIENT_SECRET_ALIAS, clientSecret.trim())
         }
-        // Touch DataStore to notify observers
+        // Touch DataStore and keep token expiry consistent without triggering expired loops on fresh tokens
         dataStore.edit { p ->
             p[Keys.cloudProcessingEnabled] = p[Keys.cloudProcessingEnabled] ?: false
+            if (accessToken.isNullOrBlank()) {
+                p.remove(Keys.cloudDriveTokenExpiresAt)
+            } else {
+                p[Keys.cloudDriveTokenExpiresAt] = now + 3300_000L
+            }
         }
     }
 
@@ -276,6 +300,8 @@ class DataStoreSettingsRepository(
         secretStore.remove(CLOUD_DRIVE_REFRESH_TOKEN_ALIAS)
         secretStore.remove(CLOUD_DRIVE_CLIENT_ID_ALIAS)
         secretStore.remove(CLOUD_DRIVE_CLIENT_SECRET_ALIAS)
+        lastAuthErrorMessage = null
+        permanentRefreshFailure = false
         dataStore.edit { p ->
             p[Keys.cloudProcessingEnabled] = false
             p.remove(Keys.cloudDriveTokenExpiresAt)
@@ -294,6 +320,8 @@ class DataStoreSettingsRepository(
             if (!nativeToken.isNullOrBlank()) {
                 val expiry = System.currentTimeMillis() + 3300_000L
                 secretStore.put(CLOUD_DRIVE_TOKEN_ALIAS, nativeToken)
+                lastAuthErrorMessage = null
+                permanentRefreshFailure = false
                 dataStore.edit { it[Keys.cloudDriveTokenExpiresAt] = expiry }
                 ReelixLog.d("Successfully refreshed Google Drive token via native AuthorizationClient")
                 return@withContext nativeToken
@@ -318,16 +346,37 @@ class DataStoreSettingsRepository(
 
         try {
             httpClient.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    ReelixLog.w("Failed to refresh Google Drive OAuth token (${response.code})")
+                    val oauthErr = runCatching { JSONObject(body).optString("error") }.getOrNull().orEmpty()
+                    val permanent = oauthErr in setOf("invalid_grant", "invalid_client", "unauthorized_client", "access_denied")
+                    permanentRefreshFailure = permanent
+                    lastAuthErrorMessage = when (oauthErr) {
+                        "invalid_grant" ->
+                            "Google Drive session expired or revoked (invalid_grant). Please reconnect Google Drive in Settings."
+                        "invalid_client", "unauthorized_client" ->
+                            "Google Drive OAuth client mismatch ($oauthErr). Re-check Google client credentials."
+                        "access_denied" ->
+                            "Google Drive access permission denied ($oauthErr). Please reconnect Google Drive in Settings."
+                        else ->
+                            "Google Drive OAuth token refresh failed (HTTP ${response.code}${if (oauthErr.isNotBlank()) ": $oauthErr" else ""})."
+                    }
+                    ReelixLog.w("Google Drive OAuth refresh failed (HTTP ${response.code}, err=$oauthErr, permanent=$permanent)")
+                    if (permanent) {
+                        // Purge dead access token so subsequent API calls do not loop with an expired bearer token
+                        secretStore.remove(CLOUD_DRIVE_TOKEN_ALIAS)
+                        dataStore.edit { it.remove(Keys.cloudDriveTokenExpiresAt) }
+                    }
                     return@withContext null
                 }
-                val body = response.body?.string().orEmpty()
                 val json = JSONObject(body)
                 val newAccessToken = json.optString("access_token")
                 if (newAccessToken.isNotBlank()) {
-                    val expiry = System.currentTimeMillis() + 3300_000L
+                    val expiresInSec = json.optLong("expires_in", 3600L).coerceAtLeast(300L)
+                    val expiry = System.currentTimeMillis() + (expiresInSec - 300L).coerceAtLeast(60L) * 1000L
                     secretStore.put(CLOUD_DRIVE_TOKEN_ALIAS, newAccessToken)
+                    lastAuthErrorMessage = null
+                    permanentRefreshFailure = false
                     dataStore.edit { it[Keys.cloudDriveTokenExpiresAt] = expiry }
                     ReelixLog.d("Successfully refreshed Google Drive OAuth access token")
                     return@withContext newAccessToken
@@ -351,7 +400,11 @@ class DataStoreSettingsRepository(
         if (!refreshed.isNullOrBlank()) {
             return refreshed
         }
-        return if (!current.isNullOrBlank()) current else null
+        // Never re-use a dead/expired token after explicit expiry or permanent OAuth rejection
+        if (permanentRefreshFailure || isExpired) {
+            return null
+        }
+        return current
     }
 
     override suspend fun recordRun(at: Long, summary: String) {

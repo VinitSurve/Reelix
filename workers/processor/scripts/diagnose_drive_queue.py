@@ -16,7 +16,17 @@ import json
 import logging
 import os
 import sys
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from workers.processor.src.storage.drive_client import (  # noqa: E402
+    DriveAuthError,
+    classify_oauth_error,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -82,7 +92,11 @@ def get_authorized_service(
             client_secret=client_secret,
             scopes=DRIVE_SCOPES,
         )
-        creds.refresh(Request())
+        try:
+            creds.refresh(Request())
+        except Exception as refresh_err:
+            err_kind, err_msg = classify_oauth_error(refresh_err)
+            raise DriveAuthError(err_kind, err_msg) from refresh_err
         return build("drive", "v3", credentials=creds, cache_discovery=False)
     else:
         raise ValueError("No valid Google Drive credentials provided (OAuth or Service Account).")
@@ -107,6 +121,7 @@ def run_diagnostics(
         "total_files_in_jobs": 0,
         "files_with_contains_query": 0,
         "files_dropped_by_contains_query": 0,
+        "duplicate_manifests": {},
         "manifests": [],
         "summary": {},
     }
@@ -231,6 +246,7 @@ def run_diagnostics(
         # 6. Parse and classify manifests
         print(f"\nManifest Details in jobs/ ({len(all_files)} files):")
         status_counts: Dict[str, int] = {}
+        item_file_counts: Dict[str, int] = {}
         for f in all_files:
             fname = f.get("name", "")
             fid = f.get("id", "")
@@ -256,6 +272,7 @@ def run_diagnostics(
                 caption = (data.get("caption") or "")[:60]
 
                 status_counts[status] = status_counts.get(status, 0) + 1
+                item_file_counts[str(item_id)] = item_file_counts.get(str(item_id), 0) + 1
                 report["manifests"].append({
                     "file_name": fname,
                     "item_id": item_id,
@@ -302,6 +319,10 @@ def run_diagnostics(
                         print(f"  • {rf.get('name')} (size={rf.get('size')}, mod={rf.get('modifiedTime')})")
             except Exception as ex:
                 print(f"Could not inspect subfolder {sub_name}: {ex}")
+
+        report["duplicate_manifests"] = {k: v for k, v in item_file_counts.items() if v > 1}
+        if report["duplicate_manifests"]:
+            print(f"\n>>> WARNING: Duplicate manifest files found in jobs/: {report['duplicate_manifests']}")
 
         report["summary"] = status_counts
         print(f"\nManifest Status Summary:")
@@ -359,8 +380,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             sa_json=sa_json,
             sa_path=sa_path,
         )
+    except DriveAuthError as e:
+        logger.error("Google Drive authentication error [%s]: %s", e.kind.value, e.message)
+        summary_path = os.getenv("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            try:
+                with open(summary_path, "a", encoding="utf-8") as fh:
+                    fh.write(
+                        f"### Drive Queue Diagnostics Failed Auth (`{e.kind.value}`)\n\n{e.message}\n"
+                    )
+            except OSError:
+                pass
+        return 1
     except Exception as e:
-        logger.error("Failed to initialize Google Drive service: %s", e)
+        err_kind, err_msg = classify_oauth_error(e)
+        logger.error("Failed to initialize Google Drive service [%s]: %s", err_kind.value, err_msg)
         return 1
 
     report = run_diagnostics(
@@ -369,6 +403,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         android_folder_id=args.android_folder_id,
         android_folder_hash=args.android_folder_hash,
     )
+
+    summary_path = os.getenv("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        try:
+            with open(summary_path, "a", encoding="utf-8") as fh:
+                fh.write(
+                    "### Drive Queue Diagnostics\n"
+                    f"- Status: `{report.get('status')}`\n"
+                    f"- Files in jobs/: `{report.get('total_files_in_jobs')}`\n"
+                    f"- Duplicate manifests: `{len(report.get('duplicate_manifests') or {})}`\n"
+                    f"- Summary counts: `{json.dumps(report.get('summary') or {})}`\n"
+                )
+        except OSError:
+            pass
 
     return 0 if report.get("status") == "COMPLETED" else 1
 

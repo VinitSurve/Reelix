@@ -50,6 +50,8 @@ open class GitHubWorkflowClient(
     private val httpClient: OkHttpClient = OkHttpClient(),
     private val baseUrl: String = "https://api.github.com",
 ) {
+    private val postDispatchFetchDelayMs: Long =
+        if (baseUrl.trimEnd('/') == "https://api.github.com") 900L else 0L
 
     /**
      * Dispatches a workflow on GitHub Actions.
@@ -97,7 +99,10 @@ open class GitHubWorkflowClient(
                 when (response.code) {
                     204 -> {
                         ReelixLog.d("Successfully dispatched workflow $cleanWorkflow on $cleanRepo ($cleanRef)")
-                        // Attempt to query the newly created run metadata
+                        // Brief delay on live GitHub API so the newly created workflow_dispatch run is indexed
+                        if (postDispatchFetchDelayMs > 0L) {
+                            kotlinx.coroutines.delay(postDispatchFetchDelayMs)
+                        }
                         val runInfo = fetchLatestRun(cleanRepo, cleanWorkflow, trimmedToken)
                         WorkflowDispatchResult.Success(runInfo)
                     }

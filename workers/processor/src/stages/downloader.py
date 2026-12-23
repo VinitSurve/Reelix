@@ -115,7 +115,6 @@ class YtDlpDownloader(MediaDownloader):
         re.compile(r"too\s+many\s+requests", re.IGNORECASE),
         re.compile(r"rate\s+limit", re.IGNORECASE),
         re.compile(r"throttl", re.IGNORECASE),
-        re.compile(r"rate\s+limit", re.IGNORECASE),
         re.compile(r"timed?\s*out", re.IGNORECASE),
         re.compile(r"connection\s+reset", re.IGNORECASE),
         re.compile(r"connection\s+refused", re.IGNORECASE),
@@ -167,30 +166,43 @@ class YtDlpDownloader(MediaDownloader):
         return yt_dlp.YoutubeDL(opts)
 
     @staticmethod
+    def _is_html_or_text_error(header: bytes) -> bool:
+        """Detects HTML/XML/JSON error responses mistakenly saved as binary media."""
+        stripped = header.lstrip().lower()
+        return stripped.startswith((b"<!doctype", b"<html", b"<head", b"<?xml", b"{"))
+
+    @staticmethod
     def _validate_media_file(file_path: Path, expected_type: str) -> bool:
         """Validates file existence, non-zero size, and magic byte signatures."""
         if not file_path.exists() or file_path.stat().st_size == 0:
             return False
         try:
             with open(file_path, "rb") as f:
-                header = f.read(32)
+                header = f.read(64)
+            if YtDlpDownloader._is_html_or_text_error(header):
+                return False
             if expected_type == "image":
                 # JPEG (\xff\xd8\xff), PNG (\x89PNG), WEBP (RIFF....WEBP)
                 if header.startswith(b"\xff\xd8\xff"):
                     return True
                 if header.startswith(b"\x89PNG\r\n\x1a\n"):
                     return True
-                if header.startswith(b"RIFF") and b"WEBP" in header:
+                if header.startswith(b"RIFF") and b"WEBP" in header[:16]:
                     return True
                 return False
             elif expected_type == "video":
                 # MP4 / QuickTime / ISO media container signatures
-                if len(header) >= 8 and header[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"skip"):
+                if len(header) >= 8 and header[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"skip", b"free"):
                     return True
                 # Matroska / WebM
                 if header.startswith(b"\x1a\x45\xdf\xa3"):
                     return True
-                return len(header) > 16
+                # Ogg / AVI / MPEG-TS
+                if header.startswith(b"OggS") or (header.startswith(b"RIFF") and b"AVI" in header[:16]):
+                    return True
+                if len(header) >= 188 and header[0:1] == b"\x47":
+                    return True
+                return False
             return True
         except Exception:
             return False
@@ -304,6 +316,18 @@ class YtDlpDownloader(MediaDownloader):
                 title = str(info.get("title")) if info.get("title") else None
                 thumbnail_url = str(info.get("thumbnail")) if info.get("thumbnail") else None
                 entries = info.get("entries")
+
+                # Unwrap single-item playlist entries returned by unprocessed metadata inspection
+                if entries and isinstance(entries, list) and len(entries) == 1 and isinstance(entries[0], dict):
+                    single = dict(entries[0])
+                    if title and not single.get("title"):
+                        single["title"] = title
+                    if caption and not single.get("description"):
+                        single["description"] = caption
+                    if thumbnail_url and not single.get("thumbnail"):
+                        single["thumbnail"] = thumbnail_url
+                    info = single
+                    entries = info.get("entries")
 
                 # ===============================================================
                 # CASE 1: Carousel / Multi-item post
@@ -494,6 +518,18 @@ class YtDlpDownloader(MediaDownloader):
                     last_status = DownloadStatus.UNAVAILABLE
                     is_retryable = False
                     break
+
+                # Guard against HTML/login error pages masquerading as MP4
+                try:
+                    with open(media_path, "rb") as _vf:
+                        if self._is_html_or_text_error(_vf.read(64)):
+                            media_path.unlink(missing_ok=True)
+                            last_error = "Instagram returned an HTML/error page instead of video media (login or availability restriction)"
+                            last_status = DownloadStatus.TRANSIENT_FAILURE
+                            is_retryable = True
+                            break
+                except OSError:
+                    pass
 
                 file_size = media_path.stat().st_size
                 duration_sec = info.get("duration")

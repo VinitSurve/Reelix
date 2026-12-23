@@ -258,13 +258,21 @@ class MockStorageClient(StorageClient):
         if not local_media_path.exists():
             return None
         sha256 = content_hash or compute_file_sha256(local_media_path)
-        ext = Path(original_file_name).suffix if original_file_name else ".mp4"
+        orig_path = Path(original_file_name) if original_file_name else local_media_path
+        ext = orig_path.suffix if orig_path.suffix else ".mp4"
+        slide_suffix = ""
+        if orig_path.stem.startswith(f"{item_id}_") and orig_path.stem != item_id:
+            cand = orig_path.stem[len(item_id):]
+            if cand.lstrip("_").isdigit():
+                slide_suffix = cand
         if attempt_epoch > 1:
-            file_id = f"media_{item_id}_gen{generation}_e{attempt_epoch}{ext}"
+            file_id = f"media_{item_id}_gen{generation}_e{attempt_epoch}{slide_suffix}{ext}"
         elif generation > 1:
-            file_id = f"media_{item_id}_gen{generation}{ext}"
+            file_id = f"media_{item_id}_gen{generation}{slide_suffix}{ext}"
+        elif slide_suffix:
+            file_id = f"media_{item_id}{slide_suffix}{ext}"
         else:
-            file_id = f"media_{item_id}.mp4"
+            file_id = f"media_{item_id}{ext}"
         dest = self.media_dir / file_id
         # Idempotent deduplication
         if dest.exists() and dest.stat().st_size > 0:

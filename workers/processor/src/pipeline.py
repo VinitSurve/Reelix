@@ -422,6 +422,9 @@ class CloudProcessingPipeline:
             success = self.process_job(job)
             if success:
                 summary.succeeded += 1
+            elif job.status == JobStatus.COMPLETED:
+                # Reconciled an already-completed job projection from immutable transition log; do not count as failure
+                summary.succeeded += 1
             else:
                 summary.failed += 1
 
@@ -447,6 +450,8 @@ class CloudProcessingPipeline:
                 logger.warning("Transition log warning for %s: %s", job.item_id, w)
             if folded.status in (JobStatus.COMPLETED, JobStatus.FAILED):
                 logger.info("Job %s is already settled (%s) according to transition log; skipping", job.item_id, folded.status.value)
+                folded.version = max(folded.version or 1, job.version or 1)
+                job.status = folded.status
                 self.storage.update_job(folded)
                 return False
             for k, v in folded.__dict__.items():

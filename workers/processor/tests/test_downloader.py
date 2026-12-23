@@ -294,6 +294,10 @@ class TestDownloader(unittest.TestCase):
         mp4_p.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"\x00" * 30)
         self.assertTrue(downloader._validate_media_file(mp4_p, "video"))
 
+        html_login_mp4 = self.output_dir / "login.mp4"
+        html_login_mp4.write_bytes(b"<!DOCTYPE html><html><title>Login - Instagram</title></html>")
+        self.assertFalse(downloader._validate_media_file(html_login_mp4, "video"))
+
 
 if __name__ == "__main__":
     unittest.main()

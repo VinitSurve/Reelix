@@ -137,6 +137,36 @@ class TestInstagramResolver(unittest.TestCase):
         self.assertEqual(res.status, ResolutionStatus.UNAVAILABLE)
         self.assertIn("User account is private", res.error_message)
 
+    def test_resolve_single_image_post_falls_back_to_process_false(self):
+        from workers.processor.src.stages.instagram_resolver import InstagramPostResolver
+        from yt_dlp.utils import DownloadError
+
+        mock_ydl_strict = MagicMock()
+        mock_ydl_strict.__enter__.return_value = mock_ydl_strict
+        mock_ydl_strict.extract_info.side_effect = DownloadError("ERROR: [Instagram] DgJzQkCE9fi: No video formats found!")
+
+        mock_ydl_loose = MagicMock()
+        mock_ydl_loose.__enter__.return_value = mock_ydl_loose
+        mock_ydl_loose.extract_info.return_value = {
+            "id": "DgJzQkCE9fi",
+            "title": "Post by creator",
+            "uploader": "creator",
+            "entries": [
+                {"thumbnails": [{"url": "https://scontent.cdninstagram.com/slide1.jpg"}]},
+                {"thumbnails": [{"url": "https://scontent.cdninstagram.com/slide2.jpg"}]},
+            ],
+        }
+
+        def factory(opts):
+            return mock_ydl_strict if opts.get("process", True) else mock_ydl_loose
+
+        resolver = InstagramPostResolver(ydl_factory=factory)
+        result = resolver.resolve("https://www.instagram.com/p/DgJzQkCE9fi/")
+        self.assertEqual(ResolutionStatus.SUCCESS, result.status)
+        self.assertEqual(InstagramMediaType.CAROUSEL, result.media_type)
+        self.assertEqual(2, len(result.items))
+        self.assertEqual("image", result.items[0].media_type)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -220,25 +220,25 @@ Reelix is designed for personal use leveraging standard platform tiers without r
    - Choose **External** user type.
    - Enter App name (`Reelix`) and your email.
    - Under **Scopes**, add `https://www.googleapis.com/auth/drive.file`.
-   - Under **Test users**, add your own Gmail address.
+   - Click **Publish App** to transition Publishing status from **Testing** to **In production** (important: Google automatically expires External **Testing** refresh tokens after **7 days**, causing `invalid_grant` failures in CI).
 4. Go to **APIs & Services → Credentials**:
    - Click **Create Credentials → OAuth client ID**.
    - Application type: **Desktop app**.
-   - Copy the **Client ID** and **Client Secret**.
+   - Download the `client_secret_*.json` file into the repository root (already gitignored by `client_secret*.json`).
 
-### 2. Generate Refresh Token & Auto-Create Root Vault
-Run the interactive setup helper:
+### 2. Authorize Google Drive & Sync GitHub Secrets Atomically
+Run the automated OAuth recovery and secret sync tool:
 ```bash
-python workers/processor/scripts/get_oauth_token.py
+python workers/processor/scripts/refresh_and_update_github_secret.py
 ```
-1. Enter your Client ID and Client Secret.
-2. Authorize in the browser window with your personal Google account.
-3. The script automatically obtains your refresh token and creates or discovers the authorized `Reelix_Vault` folder under `'root'`.
-4. Copy the printed output:
-   - `GDRIVE_CLIENT_ID`
-   - `GDRIVE_CLIENT_SECRET`
-   - `GDRIVE_REFRESH_TOKEN`
-   - `GDRIVE_FOLDER_ID`
+1. Sign in via browser with your personal Google account owning `Reelix_Vault`.
+2. The script verifies live Drive & `Reelix_Vault` access via `GoogleDriveStorageClient.verify_auth_and_vault()` and atomically updates `GDRIVE_CLIENT_ID`, `GDRIVE_CLIENT_SECRET`, and `GDRIVE_REFRESH_TOKEN` in GitHub Actions Secrets without printing any secret material.
+3. For initial interactive setup with `GDRIVE_FOLDER_ID` creation, you can also run `python workers/processor/scripts/get_oauth_token.py`.
+
+You can run the read-only Drive preflight anytime:
+```bash
+python -m workers.processor.scripts.auth_preflight
+```
 
 ### 3. Get a Free Gemini API Key
 1. Go to [Google AI Studio](https://aistudio.google.com/).
@@ -273,20 +273,11 @@ python3 -m unittest discover -s workers/processor/tests -v
 # or via pytest:
 PYTHONPATH=. pytest workers/processor/tests
 ```
-Output:
-```text
-163 passed, 5 skipped in 13.18s
-```
-*(163 unit & mock integration tests passed; 5 live external tests explicitly skipped when live credentials are not set)*
+*(Offline deterministic tests and mocked Drive/AI tests run automatically; live external integration tests run when `REELIX_LIVE_INTEGRATION=1`.)*
 
 ### 2. Run Android Unit Tests
 ```bash
-./gradlew :app:testDebugUnitTest
-```
-Output:
-```text
-BUILD SUCCESSFUL
-93 tests completed, 0 failed, 0 skipped
+./gradlew :app:testDebugUnitTest --continue
 ```
 
 ### 3. Build Android Debug APK

@@ -93,6 +93,12 @@ class WorkerConfig:
                 if k.strip() and k.strip() not in groq_keys:
                     groq_keys.append(k.strip())
 
+        raw_mock = (
+            os.getenv("REELIX_MOCK_MODE")
+            if os.getenv("REELIX_MOCK_MODE") is not None
+            else os.getenv("MOCK_STORAGE", "")
+        )
+
         return cls(
             gemini_api_key=os.getenv("GEMINI_API_KEY"),
             gemini_model=os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
@@ -113,5 +119,5 @@ class WorkerConfig:
             heartbeat_interval_seconds=int(os.getenv("HEARTBEAT_INTERVAL_SECONDS", "30")),
             firestore_project_id=os.getenv("FIRESTORE_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT"),
             allow_local_worker=os.getenv("ALLOW_LOCAL_WORKER") == "1",
-            mock_mode=os.getenv("MOCK_STORAGE", "").lower() in ("true", "1", "yes"),
+            mock_mode=raw_mock.strip().lower() in ("true", "1", "yes"),
         )
