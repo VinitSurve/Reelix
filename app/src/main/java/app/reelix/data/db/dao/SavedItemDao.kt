@@ -163,6 +163,27 @@ interface SavedItemDao {
     )
     suspend fun dueItemIds(now: Long, limit: Int): List<String>
 
+    /** Returns items needing cloud upload (excludes QUEUED items already confirmed CLOUD_OFFLOADED). */
+    @Query(
+        """
+        SELECT id FROM saved_items
+        WHERE processingStatus = 'WAITING_UPLOAD'
+           OR (processingStatus = 'WAITING_RETRY' AND (nextAttemptAt IS NULL OR nextAttemptAt <= :now))
+           OR (
+               processingStatus = 'QUEUED'
+               AND NOT EXISTS (
+                   SELECT 1 FROM processing_events pe
+                   WHERE pe.savedItemId = saved_items.id AND pe.status = 'CLOUD_OFFLOADED'
+               )
+           )
+        ORDER BY
+            CASE WHEN processingStatus = 'WAITING_UPLOAD' THEN 0 ELSE 1 END,
+            createdAt DESC
+        LIMIT :limit
+        """,
+    )
+    suspend fun dueCloudUploadItemIds(now: Long, limit: Int): List<String>
+
     @Query(
         """
         SELECT COUNT(*) FROM saved_items

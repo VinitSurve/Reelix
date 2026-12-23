@@ -85,8 +85,8 @@ class HomeViewModel(
         if (cloudSyncRepository != null) {
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching {
-                    cloudSyncRepository.uploadPendingDueItems(limit = 10)
                     cloudSyncRepository.syncCompletedJobs()
+                    cloudSyncRepository.uploadPendingDueItems(limit = 25)
                 }
             }
         }
@@ -129,14 +129,15 @@ class HomeViewModel(
             if (cloudSyncRepository != null) {
                 withContext(Dispatchers.IO) {
                     runCatching {
-                        val uploaded = cloudSyncRepository.uploadPendingDueItems(limit = 10)
                         val synced = cloudSyncRepository.syncCompletedJobs()
-                        if (uploaded > 0 && synced > 0) {
-                            _feedback.value = "Offloaded $uploaded item(s), synced $synced from Drive"
-                        } else if (uploaded > 0) {
-                            _feedback.value = "Offloaded $uploaded item(s) to cloud queue"
-                        } else if (synced > 0) {
-                            _feedback.value = "Synced $synced item(s) from Google Drive"
+                        val uploaded = cloudSyncRepository.uploadPendingDueItems(limit = 25)
+                        val uploadError = cloudSyncRepository.consumeLastUploadError()
+                        _feedback.value = when {
+                            !uploadError.isNullOrBlank() -> "Synced $synced from Drive; upload deferred: $uploadError"
+                            uploaded > 0 && synced > 0 -> "Synced $synced from Drive, offloaded $uploaded item(s)"
+                            synced > 0 -> "Synced $synced item(s) from Google Drive"
+                            uploaded > 0 -> "Offloaded $uploaded item(s) to cloud queue"
+                            else -> "Vault up to date with Google Drive"
                         }
                     }
                 }

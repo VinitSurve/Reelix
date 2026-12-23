@@ -22,6 +22,8 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -2079,5 +2081,166 @@ class CloudSyncTest {
         container.fakeCloudClient.jobs[itemId] = completedNoAi.copy(status = "QUEUED", projectionVersion = 6L)
         container.cloudSyncRepository.syncCompletedJobs()
         assertEquals(ProcessingStatus.COMPLETED, container.savedItemRepository.getItem(itemId)!!.processingStatus)
+    }
+
+    @Test
+    fun awaitingCountReconcilesAcrossQueuedBacklogAndDeduplicatesDuplicateManifests() = runTest {
+        container.fakeSettings.update { it.copy(cloudProcessingEnabled = true, cloudDriveFolderId = "vault-1") }
+        val itemIds = mutableListOf<String>()
+        for (i in 1..6) {
+            val link = InstagramLink(
+                originalUrl = "https://www.instagram.com/reel/Backlog$i/",
+                normalizedUrl = "https://www.instagram.com/reel/Backlog$i",
+                shortcode = "Backlog$i",
+                contentType = ContentType.REEL,
+            )
+            val saved = container.savedItemRepository.saveLink(link, source = SaveSource.SHARE) as LinkSaveOutcome.Saved
+            itemIds.add(saved.itemId)
+        }
+
+        // Before offload: all 6 are WAITING_UPLOAD -> awaiting == 6
+        assertEquals(6, container.savedItemRepository.observeCounts().first().awaiting)
+        assertEquals(6, container.processingRepository.dueCloudUploadItemIds(limit = 20).size)
+
+        // Offload all 6 -> all move to QUEUED with CLOUD_OFFLOADED event; awaiting stays 6, dueCloudUploadItemIds drops to 0
+        val uploaded = container.cloudSyncRepository.uploadPendingDueItems(limit = 10)
+        assertEquals(6, uploaded)
+        assertEquals(6, container.savedItemRepository.observeCounts().first().awaiting)
+        assertEquals(
+            "Already CLOUD_OFFLOADED QUEUED items must not loop indefinitely in dueCloudUploadItemIds",
+            0,
+            container.processingRepository.dueCloudUploadItemIds(limit = 20).size,
+        )
+
+        // Simulate CloudSyncClient returning duplicate manifests for item 0..2 (stale QUEUED + COMPLETED)
+        val duplicateClient = object : app.reelix.cloud.CloudSyncClient by container.fakeCloudClient {
+            override suspend fun listCompletedJobs(): List<CloudJobManifest> {
+                val base = itemIds.take(3).map { id ->
+                    CloudJobManifest(
+                        itemId = id,
+                        source = "SHARE",
+                        originalUrl = "https://www.instagram.com/reel/Backlog/",
+                        status = "COMPLETED",
+                        generation = 1,
+                        projectionVersion = 3L,
+                        stages = CloudStageStates(
+                            acquisition = "SUCCEEDED",
+                            audioExtraction = "SUCCEEDED",
+                            transcription = "SUCCEEDED",
+                            geminiAnalysis = "SUCCEEDED",
+                        ),
+                        results = CloudJobResults(
+                            transcript = "Transcript $id",
+                            analysis = CloudAnalysisResult(
+                                summary = "Summary",
+                                detailedSummary = "Detailed",
+                                mainTopic = "Topic",
+                                category = "Tech",
+                                keywords = listOf("ai"),
+                                tags = listOf("tech"),
+                                keyTakeaways = listOf("Key point"),
+                                importantConcepts = listOf("Concept"),
+                                actionableSteps = listOf("Action"),
+                                modelName = "gemini-3.6-flash",
+                                generatedAt = container.clock.now(),
+                            ),
+                        ),
+                        createdAt = container.clock.now(),
+                        updatedAt = container.clock.now(),
+                    )
+                }
+                // Include trailing stale QUEUED duplicate manifests after COMPLETED
+                return base + base.map { it.copy(status = "QUEUED", results = CloudJobResults(), stages = CloudStageStates()) }
+            }
+        }
+        val repoWithDupClient = app.reelix.cloud.CloudSyncRepository(
+            db = container.database,
+            savedItemRepository = container.savedItemRepository,
+            cloudClient = duplicateClient,
+            settingsRepository = container.settingsRepository,
+            indexer = container.indexer,
+            clock = container.clock,
+        )
+
+        val synced = repoWithDupClient.syncCompletedJobs()
+        assertEquals(3, synced)
+
+        val countsAfter = container.savedItemRepository.observeCounts().first()
+        assertEquals(3, countsAfter.awaiting)
+        assertEquals(3, countsAfter.transcribed)
+        assertEquals(3, countsAfter.aiEnriched)
+        for (id in itemIds.take(3)) {
+            assertEquals(ProcessingStatus.COMPLETED, container.savedItemRepository.getItem(id)!!.processingStatus)
+        }
+        for (id in itemIds.drop(3)) {
+            assertEquals(ProcessingStatus.QUEUED, container.savedItemRepository.getItem(id)!!.processingStatus)
+        }
+    }
+
+    @Test
+    fun googleDriveCloudClientEncodesPageTokenAndDeduplicatesDuplicateDriveFiles() = runTest {
+        val seenListUrls = mutableListOf<String>()
+        val downloadedFileIds = mutableListOf<String>()
+        var listJobsCallCount = 0
+
+        val interceptClient = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val fullUrl = req.url.toString()
+                val rawQuery = req.url.encodedQuery.orEmpty()
+
+                val jsonBody = when {
+                    fullUrl.contains("alt=media") -> {
+                        val fileId = req.url.pathSegments.last()
+                        downloadedFileIds.add(fileId)
+                        when (fileId) {
+                            "file-completed" -> """{"item_id":"item-dup","source":"SHARE","status":"COMPLETED","generation":1,"projection_version":4,"created_at":1000,"updated_at":4000}"""
+                            "file-page2" -> """{"item_id":"item-p2","source":"SHARE","status":"COMPLETED","generation":1,"projection_version":2,"created_at":1000,"updated_at":2000}"""
+                            else -> "{}"
+                        }
+                    }
+                    rawQuery.contains("mimeType") && rawQuery.contains("jobs") -> {
+                        """{"files":[{"id":"jobs-folder-id","name":"jobs"}]}"""
+                    }
+                    else -> {
+                        seenListUrls.add(fullUrl)
+                        listJobsCallCount++
+                        if (listJobsCallCount == 1) {
+                            """{"nextPageToken":"~!!~tok+2/a=","files":[{"id":"file-completed","name":"item-dup.json","appProperties":{"reelix_status":"COMPLETED"}},{"id":"file-stale-queued","name":"item-dup.json","appProperties":{"reelix_status":"QUEUED"}}]}"""
+                        } else {
+                            """{"files":[{"id":"file-page2","name":"item-p2.json","appProperties":{"reelix_status":"COMPLETED"}}]}"""
+                        }
+                    }
+                }
+
+                okhttp3.Response.Builder()
+                    .request(req)
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(jsonBody.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val driveClient = app.reelix.cloud.GoogleDriveCloudClient(
+            client = interceptClient,
+            folderIdProvider = { "vault-root-id" },
+            tokenProvider = { "valid-access-token" },
+        )
+
+        val jobs = driveClient.listCompletedJobs()
+        assertEquals(2, jobs.size)
+        assertEquals(listOf("item-dup", "item-p2"), jobs.map { it.itemId })
+        assertEquals("COMPLETED", jobs[0].status)
+        assertEquals(2, seenListUrls.size)
+        assertTrue(
+            "pageToken must be URL-encoded on page 2 requests",
+            seenListUrls[1].contains("pageToken=%7E%21%21%7Etok%2B2%2Fa%3D"),
+        )
+        assertFalse(
+            "Stale duplicate QUEUED file must not even download alt=media when settled appProperties exists",
+            downloadedFileIds.contains("file-stale-queued"),
+        )
     }
 }

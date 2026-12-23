@@ -427,7 +427,7 @@ class GoogleDriveStorageClient(StorageClient):
                 q=query,
                 fields="nextPageToken, files(id, name, modifiedTime, version)",
                 orderBy="modifiedTime asc",
-                pageSize=max(limit * 3, 20),
+                pageSize=min(max(limit * 5, 100), 1000),
                 pageToken=page_token,
             ).execute()
 
@@ -726,6 +726,13 @@ class GoogleDriveStorageClient(StorageClient):
             try:
                 req = service.files().update(
                     fileId=remote_file_id,
+                    body={
+                        "appProperties": {
+                            "reelix_item_id": job.item_id,
+                            "reelix_status": job.status.value,
+                            "reelix_generation": str(job.generation),
+                        }
+                    },
                     media_body=media_body,
                     fields="id, modifiedTime, version",
                 )
@@ -765,6 +772,11 @@ class GoogleDriveStorageClient(StorageClient):
                 "name": filename,
                 "parents": [jobs_folder],
                 "mimeType": "application/json",
+                "appProperties": {
+                    "reelix_item_id": job.item_id,
+                    "reelix_status": job.status.value,
+                    "reelix_generation": str(job.generation),
+                },
             }
             try:
                 service.files().create(

@@ -28,6 +28,7 @@ class ProcessingRepository(
 
     suspend fun resetInterrupted(): Int = itemDao.resetInterrupted(clock.now())
     suspend fun dueItemIds(limit: Int): List<String> = itemDao.dueItemIds(clock.now(), limit)
+    suspend fun dueCloudUploadItemIds(limit: Int): List<String> = itemDao.dueCloudUploadItemIds(clock.now(), limit)
     suspend fun countDue(): Int = itemDao.countDue(clock.now())
     suspend fun earliestFutureRetry(): Long? = itemDao.earliestFutureRetry(clock.now())
     suspend fun claim(id: String): Boolean = itemDao.claim(id, clock.now()) == 1

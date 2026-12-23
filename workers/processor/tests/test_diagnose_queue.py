@@ -125,6 +125,32 @@ class TestDiagnoseDriveQueue(unittest.TestCase):
         self.assertEqual("COMPLETED", report["status"])
         self.assertEqual({"uuid-dup": 2}, report["duplicate_manifests"])
 
+    def test_run_diagnostics_paginates_beyond_100_files_in_jobs(self):
+        service = MagicMock()
+        service.files().list.return_value.execute.side_effect = [
+            {"files": [{"id": "root-123", "name": "Reelix_Vault"}]},
+            {"files": [{"id": "jobs-456", "name": "jobs"}]},
+            # Query A page 1 + page 2
+            {"files": [{"id": "f1", "name": "item-1.json"}], "nextPageToken": "tok-2"},
+            {"files": [{"id": "f2", "name": "item-2.json"}]},
+            # Query B
+            {"files": [{"id": "f1", "name": "item-1.json"}, {"id": "f2", "name": "item-2.json"}]},
+        ]
+        service.files().get.return_value.execute.return_value = {
+            "id": "root-123",
+            "name": "Reelix_Vault",
+            "mimeType": "application/vnd.google-apps.folder",
+            "trashed": False,
+        }
+        service.files().get_media.return_value.execute.side_effect = [
+            json.dumps({"item_id": "item-1", "status": "QUEUED"}).encode("utf-8"),
+            json.dumps({"item_id": "item-2", "status": "COMPLETED"}).encode("utf-8"),
+        ]
+        report = run_diagnostics(service=service, gdrive_folder_id="root-123")
+        self.assertEqual("COMPLETED", report["status"])
+        self.assertEqual(2, report["total_files_in_jobs"])
+        self.assertEqual({"QUEUED": 1, "COMPLETED": 1}, report["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

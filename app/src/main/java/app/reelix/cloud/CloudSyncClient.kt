@@ -422,6 +422,8 @@ class GoogleDriveCloudClient(
                         JSONObject().apply {
                             put("reelix_item_id", manifest.itemId)
                             put("reelix_type", "manifest")
+                            put("reelix_status", manifest.status)
+                            put("reelix_generation", manifest.generation.toString())
                         },
                     )
                 }
@@ -502,11 +504,11 @@ class GoogleDriveCloudClient(
 
         try {
             val jobsFolderId = ensureSubfolder("jobs", rootFolderId, token)
-            val files = mutableListOf<Pair<String, String>>()
+            val files = mutableListOf<Triple<String, String, String?>>() // (driveFileId, name, appStatus)
             var pageToken: String? = null
             do {
-                val pageQuery = if (pageToken != null) "&pageToken=$pageToken" else ""
-                val listUrl = "https://www.googleapis.com/drive/v3/files?q='${jobsFolderId}'+in+parents+and+trashed=false&orderBy=modifiedTime+desc&fields=nextPageToken,files(id,name)&pageSize=50$pageQuery"
+                val pageQuery = if (pageToken != null) "&pageToken=${URLEncoder.encode(pageToken, "UTF-8")}" else ""
+                val listUrl = "https://www.googleapis.com/drive/v3/files?q='${jobsFolderId}'+in+parents+and+trashed=false&orderBy=modifiedTime+desc&fields=nextPageToken,files(id,name,appProperties)&pageSize=100$pageQuery"
                 fun buildListReq(tok: String) = Request.Builder()
                     .url(listUrl)
                     .addHeader("Authorization", "Bearer $tok")
@@ -530,7 +532,9 @@ class GoogleDriveCloudClient(
                     if (arr != null) {
                         for (i in 0 until arr.length()) {
                             val obj = arr.getJSONObject(i)
-                            files.add(obj.getString("id") to obj.getString("name"))
+                            val props = obj.optJSONObject("appProperties")
+                            val appStatus = props?.optString("reelix_status")?.takeIf { it.isNotBlank() }
+                            files.add(Triple(obj.getString("id"), obj.getString("name"), appStatus))
                         }
                     }
                     val next = json.optString("nextPageToken")
@@ -538,9 +542,12 @@ class GoogleDriveCloudClient(
                 }
             } while (pageToken != null)
 
+            // Skip stale duplicate QUEUED files when a settled manifest exists for the same filename
+            val namesWithSettledStatus = files.filter { (_, _, st) -> st != null && st != "QUEUED" }.mapTo(HashSet()) { it.second }
             val settledByItem = LinkedHashMap<String, CloudJobManifest>()
-            for ((id, name) in files) {
+            for ((id, name, appStatus) in files) {
                 if (!name.endsWith(".json")) continue
+                if (appStatus == "QUEUED" && name in namesWithSettledStatus) continue
                 val contentUrl = "https://www.googleapis.com/drive/v3/files/$id?alt=media"
                 fun buildContentReq(tok: String) = Request.Builder().url(contentUrl).addHeader("Authorization", "Bearer $tok").get().build()
                 var fetchResp = client.newCall(buildContentReq(token)).execute()

@@ -30,8 +30,8 @@ class CloudSyncWorker(
                 ReelixLog.d("CloudSyncWorker: Integrated $synced completed cloud job(s)")
             }
 
-            // 2. Upload any queued items waiting for cloud offload
-            val dueIds = container.processingRepository.dueItemIds(limit = 5)
+            // 2. Upload any un-offloaded items waiting for Google Drive
+            val dueIds = container.processingRepository.dueCloudUploadItemIds(limit = 5)
             for (id in dueIds) {
                 cloudSyncRepo.uploadPendingItem(id)
             }

@@ -55,8 +55,8 @@ class ProcessingWorker(
                     settings.recordRun(now, "Synced $synced completed cloud job(s)")
                 }
 
-                // 2. Offload pending due items to Google Drive
-                val dueIds = processingRepository?.dueItemIds(prefs.jobsPerRun) ?: emptyList()
+                // 2. Offload pending due items to Google Drive (skip already CLOUD_OFFLOADED items)
+                val dueIds = processingRepository?.dueCloudUploadItemIds(prefs.jobsPerRun) ?: emptyList()
                 var uploaded = 0
                 for (id in dueIds) {
                     if (cloudSyncRepository.uploadPendingItem(id)) {

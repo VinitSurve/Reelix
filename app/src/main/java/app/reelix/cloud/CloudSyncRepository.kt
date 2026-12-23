@@ -407,7 +407,7 @@ class CloudSyncRepository(
             }
             val now = clock.now()
             itemDao.resetInterrupted(now)
-            val dueIds = itemDao.dueItemIds(now, limit)
+            val dueIds = itemDao.dueCloudUploadItemIds(now, limit)
             var uploaded = 0
             for (id in dueIds) {
                 val item = itemDao.getById(id)
@@ -425,7 +425,8 @@ class CloudSyncRepository(
         syncMutex.withLock {
             if (!cloudClient.isConfigured()) return@withLock 0
 
-        val completed = cloudClient.listCompletedJobs()
+        val rawCompleted = cloudClient.listCompletedJobs()
+        val completed = deduplicateManifests(rawCompleted)
         var syncedCount = 0
 
         for (manifest in completed) {
@@ -850,6 +851,33 @@ class CloudSyncRepository(
                 updateStage(ProcessingStage.COMPLETION, StageStatus.RUNNING)
             }
         }
+    }
+
+    private fun deduplicateManifests(manifests: List<CloudJobManifest>): List<CloudJobManifest> {
+        val byItem = LinkedHashMap<String, CloudJobManifest>()
+        for (candidate in manifests) {
+            val existing = byItem[candidate.itemId]
+            if (existing == null || isManifestHigherPriority(candidate, existing)) {
+                byItem[candidate.itemId] = candidate
+            }
+        }
+        return byItem.values.toList()
+    }
+
+    private fun isManifestHigherPriority(candidate: CloudJobManifest, existing: CloudJobManifest): Boolean {
+        if (candidate.generation != existing.generation) return candidate.generation > existing.generation
+        if (candidate.activeAttemptEpoch != existing.activeAttemptEpoch) return candidate.activeAttemptEpoch > existing.activeAttemptEpoch
+        if (candidate.projectionVersion != existing.projectionVersion) return candidate.projectionVersion > existing.projectionVersion
+        if (candidate.recordRevision != existing.recordRevision) return candidate.recordRevision > existing.recordRevision
+        return statusPriority(candidate.status) > statusPriority(existing.status)
+    }
+
+    private fun statusPriority(status: String): Int = when (status) {
+        "COMPLETED" -> 4
+        "PARTIAL", "FAILED" -> 3
+        "PROCESSING", "WAITING_RETRY" -> 2
+        "QUEUED" -> 1
+        else -> 0
     }
 
     private fun mapCloudStageStatus(cloudStatus: String): StageStatus = when (cloudStatus.uppercase()) {

@@ -221,16 +221,32 @@ def run_diagnostics(
     # 5. Inspect 'jobs' subfolder and compare query syntax
     print("\n--- 5. QUEUE QUERY AUDIT & MANIFEST INSPECTION ---")
     try:
-        # Query A: All untrashed files in jobs folder
+        def _list_all_pages(q_str: str, fields_str: str) -> List[Dict[str, Any]]:
+            collected: List[Dict[str, Any]] = []
+            tok: Optional[str] = None
+            while True:
+                kwargs: Dict[str, Any] = {
+                    "q": q_str,
+                    "fields": f"nextPageToken, {fields_str}",
+                    "pageSize": 1000,
+                }
+                if tok:
+                    kwargs["pageToken"] = tok
+                res = service.files().list(**kwargs).execute()
+                collected.extend(res.get("files", []))
+                tok = res.get("nextPageToken")
+                if not tok:
+                    break
+            return collected
+
+        # Query A: All untrashed files in jobs folder (paginated across >100 items)
         q_all = f"'{jobs_folder_id}' in parents and trashed = false"
-        all_res = service.files().list(q=q_all, fields="files(id, name, size, createdTime, modifiedTime)").execute()
-        all_files = all_res.get("files", [])
+        all_files = _list_all_pages(q_all, "files(id, name, size, createdTime, modifiedTime)")
         report["total_files_in_jobs"] = len(all_files)
 
         # Query B: The query previously used by Python (name contains '.json')
         q_contains = f"'{jobs_folder_id}' in parents and name contains '.json' and trashed = false"
-        contains_res = service.files().list(q=q_contains, fields="files(id, name)").execute()
-        contains_files = contains_res.get("files", [])
+        contains_files = _list_all_pages(q_contains, "files(id, name)")
         report["files_with_contains_query"] = len(contains_files)
 
         dropped = len(all_files) - len(contains_files)
